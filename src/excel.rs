@@ -7,13 +7,38 @@
 //! Writes are queued and sent together before the next read, at most 500 at a time, and when the
 //! macro ends.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use serde_json::{Value as Json, json};
 
 use crate::host::{Host, HostError};
 use crate::vba::value::{Array, R, Value, VbaError};
+
+mod books;
+mod borders;
+pub mod charts;
+pub mod shapes;
+use shapes::ShapeRef;
+mod collections;
+pub mod conditional_formats;
+mod documents;
+pub mod features;
+use conditional_formats::ConditionRef;
+mod multi;
+#[cfg(test)]
+mod objects_tests;
+mod operations;
+pub mod pivots;
+use features::Feature;
+mod printing;
+mod range_format;
+pub mod tables;
+use charts::ChartRef;
+use pivots::{PivotCacheRef, PivotKindRef, PivotRef};
+use tables::{TableKind, TableRef};
+#[cfg(test)]
+mod range_format_tests;
 
 pub const MAX_ROWS: u32 = 1_048_576;
 pub const MAX_COLS: u32 = 16_384;
@@ -49,6 +74,7 @@ impl XlRange {
         }
     }
     /// `$A$1` or `$A$1:$B$2`, as `Address` writes it.
+    #[cfg(test)]
     fn absolute(&self) -> String {
         let one = |r: u32, c: u32| format!("${}${}", col_name(c), r + 1);
         if self.r1 == self.r2 && self.c1 == self.c2 { one(self.r1, self.c1) } else { format!("{}:{}", one(self.r1, self.c1), one(self.r2, self.c2)) }
@@ -62,14 +88,42 @@ impl XlRange {
 pub enum XlObj {
     Application,
     Workbook,
+    Workbooks,
+    InWorkbook(u64, Rc<XlObj>),
     Worksheets,
     Worksheet(usize),
+    PageSetup(usize),
     Range(XlRange),
+    MultiRange(Rc<Vec<XlRange>>),
+    Areas(Rc<Vec<XlRange>>),
+    Borders(XlRange, Option<u8>),
     Font(XlRange),
     Interior(XlRange),
     Rows(XlRange),
     Columns(XlRange),
     WorksheetFunction,
+    ListObjects(usize),
+    Table(TableRef),
+    Shapes(usize),
+    Shape(ShapeRef),
+    ChartObjects(usize),
+    Chart(ChartRef),
+    Feature(XlRange, Feature),
+    FormatCondition(ConditionRef),
+    PivotCaches,
+    PivotCache(PivotCacheRef),
+    PivotTables(usize),
+    Pivot(PivotRef),
+    Names(Option<usize>),
+    DefinedName {
+        sheet: Option<usize>,
+        name: Rc<str>,
+    },
+    AutoFilter(usize),
+    Filters(usize),
+    Filter(usize, u32),
+    MultiFont(Rc<Vec<XlRange>>),
+    MultiInterior(Rc<Vec<XlRange>>),
     /// The ribbon button a macro was called from (`Sub Go(control As IRibbonControl)`).
     RibbonControl {
         id: Rc<str>,
@@ -82,12 +136,37 @@ impl XlObj {
         match self {
             XlObj::Application => "Application",
             XlObj::Workbook => "Workbook",
+            XlObj::Workbooks => "Workbooks",
+            XlObj::InWorkbook(_, o) => o.type_name(),
             XlObj::Worksheets => "Sheets",
             XlObj::Worksheet(_) => "Worksheet",
-            XlObj::Range(_) | XlObj::Rows(_) | XlObj::Columns(_) => "Range",
+            XlObj::PageSetup(_) => "PageSetup",
+            XlObj::Range(_) | XlObj::MultiRange(_) | XlObj::Rows(_) | XlObj::Columns(_) => "Range",
+            XlObj::Areas(_) => "Areas",
+            XlObj::Borders(_, None) => "Borders",
+            XlObj::Borders(_, Some(_)) => "Border",
             XlObj::Font(_) => "Font",
             XlObj::Interior(_) => "Interior",
             XlObj::WorksheetFunction => "WorksheetFunction",
+            XlObj::ListObjects(_) => "ListObjects",
+            XlObj::Table(t) => t.type_name(),
+            XlObj::Shapes(_) => "Shapes",
+            XlObj::Shape(c) => c.part.name(),
+            XlObj::ChartObjects(_) => "ChartObjects",
+            XlObj::Chart(c) => c.kind.type_name(),
+            XlObj::Feature(_, kind) => kind.name(),
+            XlObj::FormatCondition(c) => c.part.name(),
+            XlObj::PivotCaches => "PivotCaches",
+            XlObj::PivotCache(_) => "PivotCache",
+            XlObj::PivotTables(_) => "PivotTables",
+            XlObj::Pivot(p) => p.kind.type_name(),
+            XlObj::Names(_) => "Names",
+            XlObj::DefinedName { .. } => "Name",
+            XlObj::AutoFilter(_) => "AutoFilter",
+            XlObj::Filters(_) => "Filters",
+            XlObj::Filter(..) => "Filter",
+            XlObj::MultiFont(_) => "Font",
+            XlObj::MultiInterior(_) => "Interior",
             XlObj::RibbonControl { .. } => "IRibbonControl",
         }
     }
@@ -165,6 +244,18 @@ pub(crate) fn color_to_hex(n: i32) -> String {
     format!("#{:02X}{:02X}{:02X}", n & 0xFF, (n >> 8) & 0xFF, (n >> 16) & 0xFF)
 }
 
+const CELL_ERRORS: &[(u16, &str)] = &[
+    (2000, "#NULL!"),
+    (2007, "#DIV/0!"),
+    (2015, "#VALUE!"),
+    (2023, "#REF!"),
+    (2029, "#NAME?"),
+    (2036, "#NUM!"),
+    (2042, "#N/A"),
+    (2043, "#GETTING_DATA"),
+    (2045, "#SPILL!"),
+];
+
 /// A cell's value in the bridge's JSON.
 pub fn to_value(j: &Json) -> Value {
     match j {
@@ -172,7 +263,10 @@ pub fn to_value(j: &Json) -> Value {
         Json::Bool(b) => Value::Bool(*b),
         Json::Number(n) => Value::Double(n.as_f64().unwrap_or(0.0)),
         Json::String(s) => Value::str(s.as_str()),
-        Json::Object(o) if o.contains_key("error") => Value::str(o.get("error").and_then(Json::as_str).unwrap_or("#VALUE!")),
+        Json::Object(o) if o.contains_key("error") => {
+            let text = o.get("error").and_then(Json::as_str).unwrap_or("#VALUE!");
+            CELL_ERRORS.iter().find(|(_, name)| name.eq_ignore_ascii_case(text)).map(|(code, _)| Value::Error(*code)).unwrap_or_else(|| Value::str(text))
+        }
         other => Value::str(other.to_string()),
     }
 }
@@ -180,9 +274,21 @@ pub fn to_value(j: &Json) -> Value {
 pub fn to_json(v: &Value) -> R<Json> {
     Ok(match v {
         Value::Empty | Value::Missing | Value::Null => Json::Null,
+        Value::Error(code) => {
+            let text = CELL_ERRORS
+                .iter()
+                .find(|(n, _)| n == code)
+                .map(|(_, text)| *text)
+                .ok_or_else(|| VbaError::with(1004, "This Error code has no supported Excel cell representation"))?;
+            json!({"error":text})
+        }
         Value::Bool(b) => json!(b),
+        Value::Byte(i) => json!(i),
         Value::Int(i) => json!(i),
         Value::Long(i) => json!(i),
+        Value::Single(_) | Value::LongLong(_) | Value::Decimal(_) => json!(v.to_f64()?),
+        // Workbook numeric cells are binary64. Use CStr for lossless wide/decimal text.
+        Value::Currency(c) => json!(c.as_f64()),
         Value::Double(d) | Value::Date(d) => {
             if d.is_finite() {
                 json!(d)
@@ -213,8 +319,17 @@ struct Cached {
 /// The macro's view of the workbook.
 #[derive(Default)]
 pub struct Excel {
+    pub(crate) owner_uid: Option<u64>,
+    pub(crate) bound: bool,
+    pub(crate) books: HashMap<u64, Excel>,
+    pub(crate) relocations: std::collections::BTreeMap<(u64, usize), (u64, usize)>,
+    pub events_disabled: bool,
+    pub track_events: bool,
+    pub events: VecDeque<Json>,
+    pub(crate) form_pending: bool,
     /// Sheets the macro has seen, by id (a renamed sheet keeps its id).
     pub sheets: Vec<String>,
+    pub(crate) find_state: Json,
     pending: Vec<Json>,
     cache: HashMap<(usize, u32, u32), (Json, Cached)>,
     /// Sheets whose used range was loaded (cells outside it are empty), until something is written.
@@ -268,21 +383,42 @@ impl Excel {
         let queued = self.pending.len();
         let mut all = std::mem::take(&mut self.pending);
         all.extend(actions);
-        if all.is_empty() {
+        if all.is_empty() && !self.form_pending {
             return Ok(Vec::new());
         }
+        self.form_pending = false;
         self.requests += 1;
         let out = host.call("host/sync", json!({"actions": all})).map_err(host_error)?;
+        if let Some(enabled) = out.get("eventsEnabled").and_then(Json::as_bool) {
+            self.events_disabled = !enabled;
+        }
+        if self.track_events
+            && !self.events_disabled
+            && let Some(events) = out.get("events").and_then(Json::as_array)
+        {
+            if self.events.len().saturating_add(events.len()) > 1024 {
+                return Err(VbaError::with(7, "Too many pending document events"));
+            }
+            self.events.extend(events.iter().cloned());
+        }
         let results = out.get("results").and_then(Json::as_array).cloned().unwrap_or_default();
         Ok(results.into_iter().skip(queued).collect())
     }
 
     /// Sends the queued writes (the macro ended, or something outside the cache is next).
     pub fn flush(&mut self, host: &mut dyn Host) -> R<()> {
-        if !self.pending.is_empty() {
+        if !self.pending.is_empty() || self.form_pending {
             self.sync(host, Vec::new())?;
         }
         Ok(())
+    }
+
+    /// A form can write a ControlSource cell outside the queued Excel actions.
+    pub(crate) fn after_form(&mut self) {
+        self.cache.clear();
+        self.used.clear();
+        self.wrote = true;
+        self.form_pending = true;
     }
 
     fn write(&mut self, host: &mut dyn Host, action: Json) -> R<()> {
@@ -520,6 +656,9 @@ impl Excel {
             [a] => one(self, a),
             [a, b] => {
                 let (x, y) = (one(self, a)?, one(self, b)?);
+                if x.sheet != y.sheet {
+                    return Err(VbaError::new(1004));
+                }
                 Ok(XlRange { sheet: x.sheet, r1: x.r1.min(y.r1), c1: x.c1.min(y.c1), r2: x.r2.max(y.r2), c2: x.c2.max(y.c2) })
             }
             _ => Err(VbaError::new(450)),
@@ -644,12 +783,17 @@ impl Excel {
         for a in args {
             match a {
                 Value::Object(crate::vba::value::Obj::Xl(o)) => {
-                    let r = self.range_of(o).ok_or(VbaError::new(13))?;
-                    for v in self.values(host, &r)?.into_iter().flatten() {
-                        match v {
-                            Json::Number(n) => out.push(n.as_f64().unwrap_or(0.0)),
-                            Json::Null => {}
-                            _ => *count_text += 1,
+                    let ranges = self.object_ranges(o)?;
+                    if ranges.iter().map(XlRange::count).sum::<u64>() > MAX_CELLS {
+                        return Err(VbaError::new(7));
+                    }
+                    for r in ranges {
+                        for v in self.values(host, &r)?.into_iter().flatten() {
+                            match v {
+                                Json::Number(n) => out.push(n.as_f64().unwrap_or(0.0)),
+                                Json::Null => {}
+                                _ => *count_text += 1,
+                            }
                         }
                     }
                 }
@@ -681,15 +825,164 @@ impl Excel {
 
     /// `object.name` or `object.name(args)`: a property's value or a method's result.
     pub fn member(&mut self, host: &mut dyn Host, o: &XlObj, name: &str, args: Args, named: &[(String, Value)]) -> R<Value> {
+        let o = self.relocated(o);
+        let o = &o;
+        let args = args.iter().map(|v| self.relocated_value(v)).collect::<Vec<_>>();
+        let args = args.as_slice();
+        let named = named.iter().map(|(k, v)| (k.clone(), self.relocated_value(v))).collect::<Vec<_>>();
+        let named = named.as_slice();
         let n = name.to_ascii_lowercase();
+        if matches!(n.as_str(), "copy" | "move")
+            && self.owner_uid.is_some()
+            && let Some(result) = self.transfer_sheet(host, o, &n, args, named)?
+        {
+            return Ok(result);
+        }
+        if matches!(n.as_str(), "copy" | "cut")
+            && (matches!(o, XlObj::Range(_)) || matches!(o,XlObj::InWorkbook(_,inner) if matches!(inner.as_ref(),XlObj::Range(_))))
+            && self.owner_uid.is_some()
+            && let Some(result) = self.cross_copy(host, o, &n, args, named)?
+        {
+            return Ok(result);
+        }
+        if let XlObj::InWorkbook(id, inner) = o {
+            return self.scoped_member(host, *id, inner, name, args, named);
+        }
+        if !self.bound
+            && self.owner_uid.is_some()
+            && matches!(o, XlObj::Application)
+            && matches!(
+                n.as_str(),
+                "activesheet"
+                    | "activecell"
+                    | "selection"
+                    | "sheets"
+                    | "worksheets"
+                    | "range"
+                    | "cells"
+                    | "rows"
+                    | "columns"
+                    | "names"
+                    | "chartobjects"
+                    | "pivottables"
+            )
+        {
+            let active = self.active_book(host)?;
+            if Some(active) != self.owner_uid {
+                return self.scoped_member(host, active, o, name, args, named);
+            }
+            self.forget();
+        }
         let obj = |x: XlObj| Ok(Value::Object(crate::vba::value::Obj::Xl(x)));
         match (o, n.as_str()) {
+            (XlObj::Workbook | XlObj::Worksheet(_) | XlObj::Range(_), "printout" | "printpreview") => self.print_object(host, o, &n, args, named),
+            (XlObj::Worksheet(s), "pagesetup") => {
+                operations::bind(args, named, &[], 0)?;
+                obj(XlObj::PageSetup(*s))
+            }
+            (XlObj::PageSetup(s), p) => self.page_setup(host, *s, p, args, named, None),
+            (XlObj::Application, "inchestopoints" | "centimeterstopoints") => {
+                let a = operations::bind(args, named, if n == "inchestopoints" { &["Inches"] } else { &["Centimeters"] }, 1)?;
+                let n = a.first().ok_or(VbaError::new(449))?.to_f64()? * if n == "inchestopoints" { 72.0 } else { 72.0 / 2.54 };
+                if !n.is_finite() {
+                    return Err(VbaError::new(6));
+                }
+                Ok(Value::Double(n))
+            }
+            (XlObj::ListObjects(sheet), p) => self.list_objects_member(host, *sheet, p, args, named),
+            (XlObj::Table(t), p) => self.table_member(host, *t, p, args, named),
+            (XlObj::Worksheet(sheet), "shapes") => {
+                if args.is_empty() && named.is_empty() {
+                    obj(XlObj::Shapes(*sheet))
+                } else {
+                    self.shapes_member(host, *sheet, "item", args, named)
+                }
+            }
+            (XlObj::Shapes(sheet), p) => self.shapes_member(host, *sheet, p, args, named),
+            (XlObj::Shape(c), p) => self.shape_member(host, *c, p, args, named),
+            (XlObj::Worksheet(sheet), "chartobjects") => self.chart_objects(host, *sheet, args, named),
+            (XlObj::ChartObjects(sheet), p) => self.chart_objects_member(host, *sheet, p, args, named),
+            (XlObj::Chart(c), p) => self.chart_member(host, *c, p, args, named),
+            (XlObj::Application, "chartobjects") => {
+                let sheet = self.active_sheet(host)?;
+                self.chart_objects(host, sheet, args, named)
+            }
+            (XlObj::Feature(r, k), p) => self.feature_member(host, *r, *k, p, args, named),
+            (XlObj::FormatCondition(c), p) => self.condition_member(host, *c, p, args, named),
+            (XlObj::Worksheet(sheet), p @ ("comments" | "hyperlinks")) => {
+                self.cell_member(host, XlRange { sheet: *sheet, r1: 0, c1: 0, r2: MAX_ROWS - 1, c2: MAX_COLS - 1 }, p, args, named)
+            }
+            (XlObj::Workbook, "pivotcaches") => self.pivot_caches(host, args, named),
+            (XlObj::Workbook, "refreshall") => self.refresh_all_pivots(host, args, named),
+            (XlObj::PivotCaches, p) => self.pivot_caches_member(host, p, args, named),
+            (XlObj::PivotCache(c), p) => self.pivot_cache_member(host, c, p, args, named),
+            (XlObj::Worksheet(sheet), "pivottables") => self.pivot_tables(host, *sheet, args, named),
+            (XlObj::PivotTables(sheet), p) => self.pivot_tables_member(host, *sheet, p, args, named),
+            (XlObj::Pivot(pt), p) => self.pivot_member(host, pt, p, args, named),
+            (XlObj::Application, "pivottables") => {
+                let sheet = self.active_sheet(host)?;
+                self.pivot_tables(host, sheet, args, named)
+            }
+            (XlObj::Worksheet(sheet), "listobjects") => self.list_objects(host, *sheet, args, named),
+            (XlObj::Names(_) | XlObj::DefinedName { .. } | XlObj::AutoFilter(_) | XlObj::Filters(_) | XlObj::Filter(..), p) => {
+                self.collection_member(host, o, p, args, named)
+            }
+            (XlObj::Application, "union" | "intersect") => self.combine_ranges(&n, args, named),
+            (XlObj::Application | XlObj::Workbook, "names") => self.names_member(host, None, args, named),
+            (XlObj::Worksheet(s), "names") => self.names_member(host, Some(*s), args, named),
+            (XlObj::Worksheet(s), "autofilter") => {
+                operations::bind(args, named, &[], 0)?;
+                let data = self.filter_data(host, *s)?;
+                if data.is_null() { Ok(Value::Nothing) } else { obj(XlObj::AutoFilter(*s)) }
+            }
+            (XlObj::Worksheet(s), "showalldata") => {
+                operations::bind(args, named, &[], 0)?;
+                self.call_host(host, self.sheet_path(*s), "showalldata", Vec::new())?;
+                self.forget();
+                Ok(Value::Empty)
+            }
+            (XlObj::Workbook, "colors" | "resetcolors") => self.palette(host, args, named, None, n == "resetcolors"),
+            (XlObj::Workbook, "save" | "saveas" | "close") => self.workbook_member(host, &n, args, named),
+            (XlObj::Workbook, "saved" | "fullname" | "path" | "readonly") => {
+                let out = self.load(host, json!([{"p":"workbook"}]), &[&n])?;
+                Ok(to_value(out.get(&n).unwrap_or(&Json::Null)))
+            }
+            (XlObj::Worksheet(s), "copy" | "move" | "protect" | "unprotect") => self.worksheet_member(host, *s, &n, args, named),
+            (XlObj::Worksheet(s), "visible" | "protectcontents" | "autofiltermode" | "filtermode") => {
+                let out = self.load(host, self.sheet_path(*s), &[&n])?;
+                Ok(to_value(out.get(&n).unwrap_or(&Json::Null)))
+            }
+            (XlObj::MultiRange(ranges), p) => self.multi_member(host, ranges, p, args, named),
+            (XlObj::MultiFont(ranges) | XlObj::MultiInterior(ranges), p) => {
+                self.multi_format_member(host, ranges, matches!(o, XlObj::MultiFont(_)), p, args, named)
+            }
+            (XlObj::Areas(ranges), p) => self.areas_member(ranges, p, args, named),
             // Application and the globals.
             (XlObj::Application | XlObj::Workbook, "activesheet") => {
                 let s = self.active_sheet(host)?;
                 obj(XlObj::Worksheet(s))
             }
-            (XlObj::Application, "activeworkbook" | "thisworkbook") => obj(XlObj::Workbook),
+            (XlObj::Application, "thisworkbook") => obj(XlObj::Workbook),
+            (XlObj::Application, "activeworkbook") => {
+                if self.owner_uid.is_none() {
+                    obj(XlObj::Workbook)
+                } else {
+                    let id = self.active_book(host)?;
+                    obj(self.in_book(id, XlObj::Workbook))
+                }
+            }
+            (XlObj::Application, "workbooks") => {
+                if args.is_empty() && named.is_empty() {
+                    obj(XlObj::Workbooks)
+                } else {
+                    self.workbooks(host, "item", args, named)
+                }
+            }
+            (XlObj::Workbooks, p) => self.workbooks(host, p, args, named),
+            (XlObj::Workbook, "activate") => {
+                operations::bind(args, named, &[], 0)?;
+                self.activate_book(host)
+            }
             (XlObj::Application, "activecell") => {
                 let r = self.range_at(host, json!([{"p": "workbook"}, {"m": "getActiveCell"}]))?;
                 obj(XlObj::Range(r))
@@ -710,10 +1003,16 @@ impl Excel {
                 self.member(host, &XlObj::Worksheet(s), name, args, named)
             }
             (XlObj::Application, "worksheetfunction") => obj(XlObj::WorksheetFunction),
-            (XlObj::RibbonControl { id, .. }, "id") => Ok(Value::Str(id.clone())),
-            (XlObj::RibbonControl { tag, .. }, "tag") => Ok(Value::Str(tag.clone())),
+            (XlObj::RibbonControl { id, .. }, "id") => Ok(Value::Str(id.clone().into())),
+            (XlObj::RibbonControl { tag, .. }, "tag") => Ok(Value::Str(tag.clone().into())),
             (XlObj::RibbonControl { .. }, "context") => obj(XlObj::Application),
-            (XlObj::Application, "screenupdating" | "displayalerts" | "enableevents" | "interactive") => Ok(Value::Bool(true)),
+            (XlObj::Application, "enableevents") => {
+                if self.owner_uid.is_some() {
+                    self.book_request(host, json!({"op":"list"}))?;
+                }
+                Ok(Value::Bool(!self.events_disabled))
+            }
+            (XlObj::Application, "screenupdating" | "displayalerts" | "interactive") => Ok(Value::Bool(true)),
             (XlObj::Application, "calculation") => Ok(Value::Long(-4105)),
             (XlObj::Application, "statusbar") => Ok(Value::Bool(false)),
             (XlObj::Application, "name") => Ok(Value::str("GridCraft")),
@@ -757,10 +1056,7 @@ impl Excel {
                 let out = self.load(host, self.sheet_path(*s), &["position"])?;
                 Ok(Value::Long(out.get("position").and_then(Json::as_i64).unwrap_or(0) as i32 + 1))
             }
-            (XlObj::Worksheet(s), "range") => {
-                let r = self.range_arg(host, *s, args)?;
-                obj(XlObj::Range(r))
-            }
+            (XlObj::Worksheet(s), "range") => obj(self.range_object(host, *s, args)?),
             (XlObj::Worksheet(s), "cells") => obj(Excel::cells(Excel::whole_sheet(*s), args)?),
             (XlObj::Worksheet(s), "rows") => self
                 .member(host, &XlObj::Rows(Excel::whole_sheet(*s)), "item", args, named)
@@ -791,28 +1087,64 @@ impl Excel {
             (XlObj::Worksheet(_), "parent") => obj(XlObj::Workbook),
 
             // Rows and Columns.
+            (XlObj::Rows(r) | XlObj::Columns(r), "autofit") => {
+                operations::bind(args, named, &[], 0)?;
+                self.operation(host, *r, "autofit", json!({"rows":matches!(o,XlObj::Rows(_))}), true)?;
+                Ok(Value::Empty)
+            }
             (XlObj::Rows(r), "count") => Ok(Value::Long(r.rows() as i32)),
             (XlObj::Columns(r), "count") => Ok(Value::Long(r.cols() as i32)),
-            (XlObj::Rows(r), "item") => {
-                let [i] = args else { return obj(XlObj::Rows(*r)) };
-                let i = i.to_i64()? - 1;
-                let row = Excel::offset(XlRange { r2: r.r1, ..*r }, i, 0)?;
-                obj(XlObj::Range(row))
-            }
-            (XlObj::Columns(r), "item") => {
-                let [i] = args else { return obj(XlObj::Columns(*r)) };
-                let c = match i {
-                    Value::Str(s) => i64::from(parse_a1(&format!("{s}1")).map(|x| x.1).ok_or(VbaError::new(13))?) - i64::from(r.c1),
-                    v => v.to_i64()? - 1,
+            (XlObj::Rows(r) | XlObj::Columns(r), "item") => {
+                if args.is_empty() && named.is_empty() {
+                    return obj(o.clone());
+                }
+                let bound = operations::bind(args, named, &["Index"], 1)?;
+                let [index] = bound.as_slice() else {
+                    return Err(VbaError::new(450));
                 };
-                let col = Excel::offset(XlRange { c2: r.c1, ..*r }, 0, c)?;
-                obj(XlObj::Range(col))
+                let rows = matches!(o, XlObj::Rows(_));
+                let (start, end) = if let Value::Str(s) = index {
+                    let (r1, c1, r2, c2) = parse_a1(s).ok_or(VbaError::new(1004))?;
+                    if rows {
+                        if c1 != 0 || c2 != MAX_COLS - 1 {
+                            return Err(VbaError::new(1004));
+                        }
+                        (i64::from(r1), i64::from(r2))
+                    } else {
+                        if r1 != 0 || r2 != MAX_ROWS - 1 {
+                            return Err(VbaError::new(1004));
+                        }
+                        (i64::from(c1), i64::from(c2))
+                    }
+                } else {
+                    let n = index.to_i64()?.checked_sub(1).ok_or(VbaError::new(1004))?;
+                    (n, n)
+                };
+                let mut out = if rows { Excel::offset(XlRange { r2: r.r1, ..*r }, start, 0)? } else { Excel::offset(XlRange { c2: r.c1, ..*r }, 0, start)? };
+                let length = u32::try_from(end - start).map_err(|_| VbaError::new(1004))?;
+                if rows {
+                    out.r2 = out.r1.checked_add(length).filter(|n| *n < MAX_ROWS).ok_or(VbaError::new(1004))?;
+                } else {
+                    out.c2 = out.c1.checked_add(length).filter(|n| *n < MAX_COLS).ok_or(VbaError::new(1004))?;
+                }
+                obj(XlObj::Range(out))
             }
 
             // A range.
             (XlObj::Range(r) | XlObj::Rows(r) | XlObj::Columns(r), p) => self.range_member(host, *r, p, args, named),
 
+            (XlObj::Borders(r, index), p) => self.border_member(host, *r, *index, p, args, named),
             // Font and Interior.
+            (XlObj::Font(r) | XlObj::Interior(r), "parent") => obj(XlObj::Range(*r)),
+            (XlObj::Font(r) | XlObj::Interior(r), "colorindex") => {
+                let part = if matches!(o, XlObj::Font(_)) { "font" } else { "fill" };
+                let out = self.load(host, self.sub_path(r, &["format", part]), &["colorIndex"])?;
+                match out.get("colorIndex") {
+                    Some(Json::Null) => Ok(Value::Null),
+                    Some(v) => Ok(Value::Long(v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or(VbaError::new(1004))?)),
+                    None => Err(VbaError::new(1004)),
+                }
+            }
             (XlObj::Font(r), p) => {
                 let key = match p {
                     "bold" | "italic" | "size" | "name" | "color" | "underline" | "strikethrough" => p,
@@ -821,6 +1153,9 @@ impl Excel {
                 let host_key = if key == "strikethrough" { "strikethrough" } else { key };
                 let out = self.load(host, self.sub_path(r, &["format", "font"]), &[host_key])?;
                 let v = out.get(host_key).cloned().unwrap_or(Json::Null);
+                if v.is_null() {
+                    return Ok(Value::Null);
+                }
                 Ok(match key {
                     "color" => Value::Long(v.as_str().and_then(color_from_hex).unwrap_or(0)),
                     "underline" => Value::Long(match v.as_str().unwrap_or("None") {
@@ -834,11 +1169,18 @@ impl Excel {
             }
             (XlObj::Interior(r), "color") => {
                 let out = self.load(host, self.sub_path(r, &["format", "fill"]), &["color"])?;
+                if out.get("color") == Some(&Json::Null) {
+                    return Ok(Value::Null);
+                }
                 Ok(Value::Long(out.get("color").and_then(Json::as_str).and_then(color_from_hex).unwrap_or(16_777_215)))
             }
-            (XlObj::Interior(_), "colorindex") => Err(VbaError::with(438, "Interior.ColorIndex isn't supported yet (use Interior.Color)")),
 
             // WorksheetFunction.
+            (XlObj::WorksheetFunction, f)
+                if matches!(f, "vlookup" | "hlookup" | "match" | "index" | "countif" | "sumif" | "iferror" | "if" | "round" | "roundup" | "rounddown") =>
+            {
+                self.worksheet_function(host, f, args, named)
+            }
             (XlObj::WorksheetFunction, f) => {
                 let mut nums = Vec::new();
                 let mut text = 0usize;
@@ -864,8 +1206,25 @@ impl Excel {
 
     fn range_member(&mut self, host: &mut dyn Host, r: XlRange, p: &str, args: Args, named: &[(String, Value)]) -> R<Value> {
         let obj = |x: XlObj| Ok(Value::Object(crate::vba::value::Obj::Xl(x)));
-        let _ = named;
         match p {
+            "listobject" => {
+                operations::bind(args, named, &[], 0)?;
+                let v = self.table_call(host, r.sheet, json!({"op":"containing","range":self.range_path(&r)}))?;
+                if v.is_null() {
+                    Ok(Value::Nothing)
+                } else {
+                    Ok(Value::Object(crate::vba::value::Obj::Xl(XlObj::Table(self.table_ref(r.sheet, &v, TableKind::Object, 0)?))))
+                }
+            }
+            "formatconditions" | "comment" | "addcomment" | "clearcomments" | "validation" | "hyperlinks" | "clearhyperlinks" => {
+                self.cell_member(host, r, p, args, named)
+            }
+            "pivottable" => self.range_pivot_table(host, r, args, named),
+            "find" | "findnext" | "findprevious" | "sort" | "autofilter" | "copy" | "cut" | "pastespecial" | "insert" | "delete" | "currentregion"
+            | "specialcells" | "rowheight" | "columnwidth" | "height" | "width" | "autofit" | "areas" => self.range_operation(host, r, p, args, named),
+            "merge" | "unmerge" | "mergearea" | "mergecells" | "wraptext" | "horizontalalignment" | "verticalalignment" => {
+                self.range_format_member(host, r, p, args, named)
+            }
             "value" | "value2" => {
                 let rows = self.values(host, &r)?;
                 Excel::grid_value(rows, to_value)
@@ -882,7 +1241,7 @@ impl Excel {
                 let rows = self.rows_of(host, &r, "numberFormat")?;
                 Ok(Excel::uniform(rows, to_value))
             }
-            "address" => Ok(Value::str(r.absolute())),
+            "address" | "addresslocal" => self.range_address(host, &[r], args, named),
             "row" => Ok(Value::Long(r.r1 as i32 + 1)),
             "column" => Ok(Value::Long(r.c1 as i32 + 1)),
             "count" | "countlarge" => Ok(Value::Double(r.count() as f64)),
@@ -902,11 +1261,15 @@ impl Excel {
             }
             "cells" | "item" => obj(Excel::cells(r, args)?),
             "offset" => {
+                let bound = operations::bind(args, named, &["RowOffset", "ColumnOffset"], 0)?;
+                let args = bound.as_slice();
                 let dr = args.first().filter(|v| !matches!(v, Value::Missing)).map(Value::to_i64).transpose()?.unwrap_or(0);
                 let dc = args.get(1).filter(|v| !matches!(v, Value::Missing)).map(Value::to_i64).transpose()?.unwrap_or(0);
                 obj(XlObj::Range(Excel::offset(r, dr, dc)?))
             }
             "resize" => {
+                let bound = operations::bind(args, named, &["RowSize", "ColumnSize"], 0)?;
+                let args = bound.as_slice();
                 let h = args.first().filter(|v| !matches!(v, Value::Missing)).map(Value::to_i64).transpose()?.unwrap_or(i64::from(r.rows()));
                 let w = args.get(1).filter(|v| !matches!(v, Value::Missing)).map(Value::to_i64).transpose()?.unwrap_or(i64::from(r.cols()));
                 if h < 1 || w < 1 {
@@ -921,13 +1284,14 @@ impl Excel {
                 let dir = args.first().ok_or(VbaError::new(449))?.to_i64()?;
                 obj(XlObj::Range(self.end(host, r, dir)?))
             }
+            "borders" => self.border_member_or_object(host, r, args, named),
             "font" => obj(XlObj::Font(r)),
             "interior" => obj(XlObj::Interior(r)),
             "worksheet" | "parent" => obj(XlObj::Worksheet(r.sheet)),
             "range" => {
                 // A range relative to this one: Range("A1") is its top-left cell.
-                let inner = self.range_arg(host, r.sheet, args)?;
-                obj(XlObj::Range(Excel::offset(inner, i64::from(r.r1), i64::from(r.c1))?))
+                let inner = self.range_object(host, r.sheet, args)?;
+                self.member(host, &inner, "offset", &[Value::Long(r.r1 as i32), Value::Long(r.c1 as i32)], &[])
             }
             "clearcontents" | "clearformats" | "clear" => {
                 let apply = match p {
@@ -958,9 +1322,76 @@ impl Excel {
 
     /// `object.name = value` (and `object.name(args) = value`).
     pub fn assign(&mut self, host: &mut dyn Host, o: &XlObj, name: &str, args: Args, value: &Value) -> R<()> {
+        let o = self.relocated(o);
+        let o = &o;
         let n = name.to_ascii_lowercase();
+        if let XlObj::InWorkbook(id, inner) = o {
+            return self.scoped_assign(host, *id, inner, name, args, value);
+        }
+        if !self.bound && self.owner_uid.is_some() && matches!(o, XlObj::Application) && matches!(n.as_str(), "range" | "cells") {
+            let id = self.active_book(host)?;
+            if Some(id) != self.owner_uid {
+                return self.scoped_assign(host, id, o, name, args, value);
+            }
+        }
         match (o, n.as_str()) {
-            (XlObj::Application, "screenupdating" | "displayalerts" | "enableevents" | "calculation" | "statusbar" | "interactive" | "cutcopymode") => Ok(()),
+            (XlObj::PageSetup(s), p) => {
+                self.page_setup(host, *s, p, args, &[], Some(value))?;
+                Ok(())
+            }
+            (XlObj::Table(t), p) => self.assign_table(host, *t, p, args, value),
+            (XlObj::Chart(c), p) => self.assign_chart(host, *c, p, args, value),
+            (XlObj::Feature(r, k), p) => self.feature_assign(host, *r, *k, p, args, value),
+            (XlObj::Shape(c), p) => self.shape_assign(host, *c, p, args, value),
+            (XlObj::FormatCondition(c), p) => self.condition_assign(host, *c, p, args, value),
+            (XlObj::PivotCache(c), p) => self.assign_pivot_cache(host, c, p, args, value),
+            (XlObj::Pivot(pt), p) => self.assign_pivot(host, pt, p, args, value),
+            (XlObj::DefinedName { sheet, name }, p) => self.assign_name(host, *sheet, name, p, args, value),
+            (XlObj::Worksheet(s), "autofiltermode") => {
+                if !args.is_empty() {
+                    return Err(VbaError::new(450));
+                }
+                if value.to_bool()? {
+                    return Err(VbaError::new(1004));
+                }
+                self.call_host(host, self.sheet_path(*s), "removeautofilter", Vec::new())?;
+                self.forget();
+                Ok(())
+            }
+            (XlObj::MultiFont(ranges) | XlObj::MultiInterior(ranges), _) => {
+                for r in ranges.iter() {
+                    self.assign(host, &if matches!(o, XlObj::MultiFont(_)) { XlObj::Font(*r) } else { XlObj::Interior(*r) }, name, args, value)?;
+                }
+                Ok(())
+            }
+            (XlObj::Workbook, "colors") => {
+                self.palette(host, args, &[], Some(value), false)?;
+                Ok(())
+            }
+            (XlObj::Workbook, "saved") => {
+                self.sync(host, vec![json!({"op":"set","path":[{"p":"workbook"}],"prop":"saved","value":value.to_bool()?})])?;
+                Ok(())
+            }
+            (XlObj::Worksheet(s), "visible") => {
+                self.sync(host, vec![json!({"op":"set","path":self.sheet_path(*s),"prop":"visible","value":value.to_i32()?})])?;
+                self.forget();
+                Ok(())
+            }
+            (XlObj::MultiRange(ranges), _) => {
+                for r in ranges.iter() {
+                    self.assign(host, &XlObj::Range(*r), name, args, value)?;
+                }
+                Ok(())
+            }
+            (XlObj::Range(r) | XlObj::Rows(r) | XlObj::Columns(r), "rowheight" | "columnwidth") => self.assign_size(host, *r, &n, args, value),
+            (XlObj::Application, "enableevents") => {
+                self.events_disabled = !value.to_bool()?;
+                if self.owner_uid.is_some() {
+                    self.book_request(host, json!({"op":"events","enabled":!self.events_disabled}))?;
+                }
+                Ok(())
+            }
+            (XlObj::Application, "screenupdating" | "displayalerts" | "calculation" | "statusbar" | "interactive" | "cutcopymode") => Ok(()),
             (XlObj::Application, "range" | "cells") => {
                 let s = self.active_sheet(host)?;
                 self.assign(host, &XlObj::Worksheet(s), name, args, value)
@@ -978,7 +1409,7 @@ impl Excel {
             }
             (XlObj::Worksheet(s), "range" | "cells") => {
                 let target = match n.as_str() {
-                    "range" => XlObj::Range(self.range_arg(host, *s, args)?),
+                    "range" => self.range_object(host, *s, args)?,
                     _ => Excel::cells(Excel::whole_sheet(*s), args)?,
                 };
                 self.assign(host, &target, "value", &[], value)
@@ -989,10 +1420,14 @@ impl Excel {
                 let action = json!({"op": "set", "path": self.range_path(r), "prop": "numberFormat", "value": value.to_str()?});
                 self.write(host, action)
             }
+            (XlObj::Range(r) | XlObj::Rows(r) | XlObj::Columns(r), "mergecells" | "wraptext" | "horizontalalignment" | "verticalalignment") => {
+                self.assign_range_format(host, *r, &n, args, value)
+            }
             (XlObj::Range(r), "cells" | "item") => {
                 let target = Excel::cells(*r, args)?;
                 self.assign(host, &target, "value", &[], value)
             }
+            (XlObj::Borders(r, index), p) => self.assign_border(host, *r, *index, p, args, value),
             (XlObj::Font(r), p) if p != "colorindex" => {
                 let v = match p {
                     "bold" | "italic" | "strikethrough" => json!(value.to_bool()?),
@@ -1017,17 +1452,16 @@ impl Excel {
                 let action = json!({"op": "set", "path": self.sub_path(r, &["format", "fill"]), "prop": "color", "value": color_to_hex(value.to_i32()?)});
                 self.write(host, action)
             }
-            // No fill and the automatic font colour (what recordings write); other palette indexes aren't supported.
-            (XlObj::Interior(r), "colorindex" | "pattern") if value.to_i32()? == -4142 => {
-                let action = json!({"op": "set", "path": self.sub_path(r, &["format", "fill"]), "prop": "color", "value": "none"});
-                self.write(host, action)
+            (XlObj::Interior(r), "pattern") if value.to_i32()? == -4142 => {
+                self.write(host, json!({"op":"set","path":self.sub_path(r,&["format","fill"]),"prop":"color","value":"none"}))
             }
-            (XlObj::Font(r), "colorindex") if value.to_i32()? == -4105 => {
-                let action = json!({"op": "set", "path": self.sub_path(r, &["format", "font"]), "prop": "color", "value": "auto"});
-                self.write(host, action)
-            }
-            (XlObj::Interior(_) | XlObj::Font(_), "colorindex" | "pattern") => {
-                Err(VbaError::with(438, "ColorIndex and Pattern aren't supported yet, except xlNone and xlAutomatic (use .Color)"))
+            (XlObj::Font(r) | XlObj::Interior(r), "colorindex") => {
+                let index = value.to_i32()?;
+                let font = matches!(o, XlObj::Font(_));
+                if !(1..=56).contains(&index) && index != -4105 && (font || index != -4142) {
+                    return Err(VbaError::new(1004));
+                }
+                self.write(host, json!({"op":"set","path":self.sub_path(r,&["format",if font {"font"}else{"fill"}]),"prop":"colorIndex","value":index}))
             }
             _ => Err(VbaError::new(438)),
         }
@@ -1035,9 +1469,31 @@ impl Excel {
 
     /// `object(args)`: the default member (`Range(1, 1)` is `Range.Item(1, 1)`).
     pub fn default_call(&mut self, host: &mut dyn Host, o: &XlObj, args: Args) -> R<Value> {
+        let o = self.relocated(o);
+        let o = &o;
+        if let XlObj::InWorkbook(id, inner) = o {
+            return self.scoped_member(host, *id, inner, "item", args, &[]);
+        }
+        if matches!(o, XlObj::Workbooks) {
+            return self.workbooks(host, "item", args, &[]);
+        }
         match o {
+            XlObj::MultiRange(_)
+            | XlObj::Areas(_)
+            | XlObj::Names(_)
+            | XlObj::Filters(_)
+            | XlObj::ListObjects(_)
+            | XlObj::Table(_)
+            | XlObj::Shapes(_)
+            | XlObj::ChartObjects(_)
+            | XlObj::Chart(_)
+            | XlObj::PivotCaches
+            | XlObj::PivotTables(_)
+            | XlObj::Feature(_, Feature::Comments | Feature::Hyperlinks | Feature::FormatConditions)
+            | XlObj::FormatCondition(_)
+            | XlObj::Pivot(_) => self.member(host, o, "item", args, &[]),
             XlObj::Range(_) | XlObj::Rows(_) | XlObj::Columns(_) if !args.is_empty() => self.member(host, o, "item", args, &[]),
-            XlObj::Worksheets => self.member(host, o, "item", args, &[]),
+            XlObj::Borders(_, None) | XlObj::Worksheets => self.member(host, o, "item", args, &[]),
             XlObj::Range(_) => self.member(host, o, "value", args, &[]),
             _ => Err(VbaError::new(438)),
         }
@@ -1045,8 +1501,40 @@ impl Excel {
 
     /// The objects `For Each` walks: a range's cells (row by row), the worksheets.
     pub fn items(&mut self, host: &mut dyn Host, o: &XlObj) -> R<Vec<Value>> {
+        let o = self.relocated(o);
+        let o = &o;
+        if let XlObj::InWorkbook(id, inner) = o {
+            return self.scoped_items(host, *id, inner);
+        }
+        if matches!(o, XlObj::Workbooks) {
+            return self.workbook_items(host);
+        }
         let obj = |x: XlObj| Value::Object(crate::vba::value::Obj::Xl(x));
         match o {
+            XlObj::ListObjects(_) | XlObj::Table(_) => self.table_items(host, o),
+            XlObj::ChartObjects(_) | XlObj::Chart(_) => self.chart_items(host, o),
+            XlObj::Shapes(sheet) => self.shapes_items(host, *sheet),
+            XlObj::FormatCondition(c) => self.condition_children(host, *c),
+            XlObj::Feature(r, k) => self.feature_items(host, *r, *k),
+            XlObj::PivotCaches | XlObj::PivotTables(_) | XlObj::Pivot(_) => self.pivot_items_for_each(host, o),
+            XlObj::Names(scope) => self.name_items(host, *scope),
+            XlObj::Filters(s) => {
+                let data = self.filter_data(host, *s)?;
+                let n = data.get("filters").and_then(Json::as_array).ok_or(VbaError::new(1004))?.len();
+                Ok((0..n).map(|i| obj(XlObj::Filter(*s, i as u32))).collect())
+            }
+            XlObj::Borders(r, None) => Ok((7..=10).map(|i| obj(XlObj::Borders(*r, Some(i)))).collect()),
+            XlObj::Areas(ranges) => Ok(ranges.iter().map(|r| obj(XlObj::Range(*r))).collect()),
+            XlObj::MultiRange(ranges) => {
+                if ranges.iter().map(XlRange::count).sum::<u64>() > MAX_CELLS {
+                    return Err(VbaError::new(7));
+                }
+                let mut items = Vec::new();
+                for r in ranges.iter() {
+                    items.extend(self.items(host, &XlObj::Range(*r))?);
+                }
+                Ok(items)
+            }
             XlObj::Worksheets => {
                 let names = self.sheet_names(host)?;
                 Ok(names.iter().map(|n| obj(XlObj::Worksheet(self.sheet_id(n)))).collect())
@@ -1065,8 +1553,16 @@ impl Excel {
 
     /// The value an object stands for where a value is wanted (a range's `Value`).
     pub fn default_value(&mut self, host: &mut dyn Host, o: &XlObj) -> R<Value> {
+        let o = self.relocated(o);
+        let o = &o;
+        if let XlObj::InWorkbook(id, inner) = o {
+            return self.scoped_value(host, *id, inner);
+        }
         match o {
-            XlObj::Range(_) => self.member(host, o, "value", &[], &[]),
+            XlObj::Range(_) | XlObj::MultiRange(_) => self.member(host, o, "value", &[], &[]),
+            XlObj::Pivot(pt) if matches!(pt.kind, PivotKindRef::Table | PivotKindRef::Field | PivotKindRef::DataField | PivotKindRef::Item) => {
+                self.member(host, o, "name", &[], &[])
+            }
             XlObj::Worksheet(s) => Ok(Value::str(self.sheets.get(*s).cloned().unwrap_or_default())),
             XlObj::Application => Ok(Value::str("GridCraft")),
             _ => Err(VbaError::new(438)),
@@ -1078,6 +1574,16 @@ impl Excel {
 mod tests {
     use super::*;
 
+    #[test]
+    fn variant_error_cell_json_preserves_codes_and_distinguishes_text() {
+        assert_eq!(CELL_ERRORS.len(), 9);
+        for (code, text) in CELL_ERRORS {
+            assert_eq!(to_value(&json!({"error":text})), Value::Error(*code));
+            assert_eq!(to_json(&Value::Error(*code)).unwrap(), json!({"error":text}));
+            assert_eq!(to_value(&json!(text)), Value::str(*text));
+        }
+        assert_eq!(to_json(&Value::Error(2001)).unwrap_err().number, 1004);
+    }
     #[test]
     fn addresses() {
         assert_eq!(col_name(0), "A");

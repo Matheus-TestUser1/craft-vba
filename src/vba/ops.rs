@@ -9,6 +9,7 @@ use super::value::{R, Value, VbaError, int_value, round_half_even};
 /// How wide a numeric operand is: Integer (and Boolean, Empty) < Long < Double; Date is Double.
 fn rank(v: &Value) -> u8 {
     match v {
+        Value::Byte(_) => 0,
         Value::Empty | Value::Bool(_) | Value::Int(_) => 1,
         Value::Long(_) => 2,
         Value::Date(_) => 4,
@@ -16,9 +17,24 @@ fn rank(v: &Value) -> u8 {
     }
 }
 
+/// The rank of an arithmetic result: Empty adopts a Byte partner (Byte + Empty is Byte), else the wider operand.
+fn pair_rank(a: &Value, b: &Value, ra: u8, rb: u8) -> u8 {
+    match (a, b) {
+        (Value::Byte(_), Value::Empty) | (Value::Empty, Value::Byte(_)) => 0,
+        _ => ra.max(rb),
+    }
+}
+
 /// The result typed as the wider operand: Integer and Long overflow is error 6, as in VBA.
 fn typed(v: f64, rank: u8) -> R<Value> {
     match rank {
+        0 => {
+            if v.is_finite() && (0.0..=255.0).contains(&v) {
+                Ok(Value::Byte(v as u8))
+            } else {
+                Err(VbaError::new(6))
+            }
+        }
         1 => {
             if v.is_finite() && v >= f64::from(i16::MIN) && v <= f64::from(i16::MAX) {
                 Ok(Value::Int(v as i16))
@@ -33,7 +49,8 @@ fn typed(v: f64, rank: u8) -> R<Value> {
                 Err(VbaError::new(6))
             }
         }
-        4 => Ok(Value::Date(v)),
+        4 if (-657434.0..2958466.0).contains(&v) => Ok(Value::Date(v)),
+        4 => Err(VbaError::new(6)),
         _ => {
             if v.is_finite() {
                 Ok(Value::Double(v))
@@ -54,8 +71,18 @@ fn num_operand(v: &Value) -> R<(f64, u8)> {
     }
 }
 
+/// Single combined with small integral/Empty operands stays Single. A Long,
+/// LongLong or Double promotes it to Double (MS-VBAL §5.6.9.3).
+fn single_effective(a: &Value, b: &Value) -> bool {
+    let small = |v: &Value| matches!(v, Value::Single(_) | Value::Byte(_) | Value::Int(_) | Value::Bool(_) | Value::Empty);
+    (matches!(a, Value::Single(_)) || matches!(b, Value::Single(_))) && small(a) && small(b)
+}
+
 pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
     use BinOp::*;
+    if matches!(a, Value::Error(_)) || matches!(b, Value::Error(_)) {
+        return Err(VbaError::new(13));
+    }
     // Null propagates through arithmetic and comparison.
     let null = matches!(a, Value::Null) || matches!(b, Value::Null);
     match op {
@@ -70,9 +97,66 @@ pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
         Add if matches!(a, Value::Str(_)) && matches!(b, Value::Str(_) | Value::Empty) || matches!(a, Value::Empty) && matches!(b, Value::Str(_)) => {
             Ok(Value::str(format!("{}{}", a.to_str()?, b.to_str()?)))
         }
+        Add | Sub | Mul | Div
+            if (matches!(a, Value::Decimal(_)) || matches!(b, Value::Decimal(_)))
+                && (op != Div
+                    || !matches!(a, Value::Double(_) | Value::Str(_) | Value::Currency(_) | Value::Date(_))
+                        && !matches!(b, Value::Double(_) | Value::Str(_) | Value::Currency(_) | Value::Date(_))) =>
+        {
+            let (x, y) = (a.to_decimal()?, b.to_decimal()?);
+            if op == Div && y.is_zero() {
+                return Err(VbaError::new(if x.is_zero() { 6 } else { 11 }));
+            }
+            let value = match op {
+                Add => return super::decimal::add(x, y, false).map(Value::Decimal),
+                Sub => return super::decimal::add(x, y, true).map(Value::Decimal),
+                Mul => x.checked_mul(y),
+                _ => x.checked_div(y),
+            };
+            value.map(Value::Decimal).ok_or(VbaError::new(6))
+        }
+        Add | Sub | Mul | Div if single_effective(a, b) => {
+            let (x, y) = (a.to_single()?, b.to_single()?);
+            if op == Div && y == 0.0 {
+                return Err(VbaError::new(if x == 0.0 { 6 } else { 11 }));
+            }
+            let n = match op {
+                Add => x + y,
+                Sub => x - y,
+                Mul => x * y,
+                _ => x / y,
+            };
+            super::single::finite(n).map(Value::Single)
+        }
+        Add | Sub | Mul
+            if (matches!(a, Value::LongLong(_)) || matches!(b, Value::LongLong(_)))
+                && !matches!(a, Value::Single(_) | Value::Double(_) | Value::Date(_) | Value::Currency(_) | Value::Str(_))
+                && !matches!(b, Value::Single(_) | Value::Double(_) | Value::Date(_) | Value::Currency(_) | Value::Str(_)) =>
+        {
+            let (x, y) = (a.to_wide()?, b.to_wide()?);
+            match op {
+                Add => x.checked_add(y),
+                Sub => x.checked_sub(y),
+                _ => x.checked_mul(y),
+            }
+            .map(Value::LongLong)
+            .ok_or(VbaError::new(6))
+        }
         Add | Sub | Mul => {
+            let currency = matches!(a, Value::Currency(_)) || matches!(b, Value::Currency(_));
+            let float_product = op == Mul
+                && (matches!(a, Value::Single(_) | Value::Double(_) | Value::Str(_)) || matches!(b, Value::Single(_) | Value::Double(_) | Value::Str(_)));
+            if currency && !float_product && !matches!(a, Value::Date(_)) && !matches!(b, Value::Date(_)) {
+                let (a, b) = (a.to_currency()?, b.to_currency()?);
+                return match op {
+                    Add => a.checked_add(b),
+                    Sub => a.checked_sub(b),
+                    _ => a.checked_mul(b),
+                }
+                .map(Value::Currency);
+            }
             let ((x, ra), (y, rb)) = (num_operand(a)?, num_operand(b)?);
-            let r = ra.max(rb);
+            let r = pair_rank(a, b, ra, rb);
             let v = match op {
                 Add => x + y,
                 Sub => x - y,
@@ -89,7 +173,35 @@ pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
             }
             typed(x / y, 3)
         }
+        IntDiv | Mod if matches!(a, Value::LongLong(_)) || matches!(b, Value::LongLong(_)) => {
+            let (x, y) = (a.to_wide()?, b.to_wide()?);
+            if y == 0 {
+                return Err(VbaError::new(11));
+            }
+            (if op == IntDiv { x.checked_div(y) } else { x.checked_rem(y) }).map(Value::LongLong).ok_or(VbaError::new(6))
+        }
+        IntDiv | Mod if matches!(a, Value::Single(_)) || matches!(b, Value::Single(_)) => {
+            let small = matches!(a, Value::Int(_) | Value::Bool(_)) || matches!(b, Value::Int(_) | Value::Bool(_));
+            let integral = |v: &Value| -> R<i64> { if small { v.to_i16().map(i64::from) } else { v.to_i32().map(i64::from) } };
+            let (x, y) = (integral(a)?, integral(b)?);
+            if y == 0 {
+                return Err(VbaError::new(11));
+            }
+            let result = if op == IntDiv { x / y } else { x % y };
+            if small {
+                i16::try_from(result).map(Value::Int).map_err(|_| VbaError::new(6))
+            } else {
+                i32::try_from(result).map(Value::Long).map_err(|_| VbaError::new(6))
+            }
+        }
         IntDiv | Mod => {
+            if matches!(a, Value::Currency(_) | Value::Decimal(_)) || matches!(b, Value::Currency(_) | Value::Decimal(_)) {
+                let (x, y) = (i64::from(a.to_i32()?), i64::from(b.to_i32()?));
+                if y == 0 {
+                    return Err(VbaError::new(11));
+                }
+                return i32::try_from(if op == IntDiv { x / y } else { x % y }).map(Value::Long).map_err(|_| VbaError::new(6));
+            }
             let ((x, ra), (y, rb)) = (num_operand(a)?, num_operand(b)?);
             let (x, y) = (round_half_even(x), round_half_even(y));
             if y == 0.0 {
@@ -97,7 +209,7 @@ pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
             }
             let v = if op == IntDiv { (x / y).trunc() } else { x % y };
             // Integer when both are Integer-sized, else Long (Doubles are rounded to Long first).
-            typed(v, if ra == 1 && rb == 1 { 1 } else { 2 })
+            typed(v, ra.max(rb).min(2))
         }
         Pow => {
             let ((x, _), (y, _)) = (num_operand(a)?, num_operand(b)?);
@@ -127,7 +239,10 @@ pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
             Ok(Value::Bool(like(&a.to_str()?, &b.to_str()?, compare_text)))
         }
         Is => Ok(Value::Bool(match (a, b) {
+            (Value::Object(super::value::Obj::Class(a)), Value::Object(super::value::Obj::Class(b))) => a.id == b.id,
             (Value::Nothing, Value::Nothing) => true,
+            (Value::Object(super::value::Obj::Collection(x)), Value::Object(super::value::Obj::Collection(y))) => std::rc::Rc::ptr_eq(x, y),
+            (Value::Object(super::value::Obj::Dictionary(x)), Value::Object(super::value::Obj::Dictionary(y))) => std::rc::Rc::ptr_eq(x, y),
             (Value::Object(x), Value::Object(y)) => x == y,
             (Value::Object(_), Value::Nothing) | (Value::Nothing, Value::Object(_)) => false,
             _ => return Err(VbaError::new(424)),
@@ -143,7 +258,26 @@ pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
                 }));
             }
             if null {
-                return Ok(Value::Null);
+                return super::ops_context::logical_null(op, a, b);
+            }
+            if let (Value::Byte(x), Value::Byte(y)) = (a, b) {
+                return Ok(Value::Byte(match op {
+                    And => x & y,
+                    Or => x | y,
+                    Xor => x ^ y,
+                    Eqv => !(x ^ y),
+                    _ => !x | y,
+                }));
+            }
+            if matches!(a, Value::LongLong(_)) || matches!(b, Value::LongLong(_)) {
+                let (x, y) = (a.to_wide()?, b.to_wide()?);
+                return Ok(Value::LongLong(match op {
+                    And => x & y,
+                    Or => x | y,
+                    Xor => x ^ y,
+                    Eqv => !(x ^ y),
+                    _ => !x | y,
+                }));
             }
             let (x, y) = (a.to_i32()?, b.to_i32()?);
             let v = match op {
@@ -159,18 +293,28 @@ pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
 }
 
 pub fn unary(op: UnOp, v: &Value) -> R<Value> {
+    if matches!(v, Value::Error(_)) {
+        return Err(VbaError::new(13));
+    }
     match (op, v) {
         (_, Value::Null) => Ok(Value::Null),
+        (UnOp::Not, Value::LongLong(n)) => Ok(Value::LongLong(!n)),
+        (UnOp::Neg, Value::LongLong(n)) => n.checked_neg().map(Value::LongLong).ok_or(VbaError::new(6)),
+        (UnOp::Neg, Value::Single(n)) => super::single::finite(-n).map(Value::Single),
+        (UnOp::Neg, Value::Decimal(n)) => super::decimal::parts(-n.mantissa(), n.scale()).map(Value::Decimal),
         (UnOp::Not, Value::Bool(b)) => Ok(Value::Bool(!b)),
+        (UnOp::Not, Value::Byte(n)) => Ok(Value::Byte(!n)),
         (UnOp::Not, other) => {
             let x = other.to_i32()?;
             Ok(if rank(other) == 1 { int_value(f64::from(!x)) } else { Value::Long(!x) })
         }
         (UnOp::Neg, Value::Empty) => Ok(Value::Int(0)),
+        (UnOp::Neg, Value::Byte(n)) => Ok(Value::Int(-i16::from(*n))),
         (UnOp::Neg, Value::Int(i)) => Ok(i.checked_neg().map(Value::Int).unwrap_or(Value::Long(-i32::from(*i)))),
         (UnOp::Neg, Value::Long(i)) => i.checked_neg().map(Value::Long).ok_or(VbaError::new(6)),
         (UnOp::Neg, Value::Bool(b)) => Ok(Value::Int(if *b { 1 } else { 0 })),
-        (UnOp::Neg, Value::Date(d)) => Ok(Value::Date(-d)),
+        (UnOp::Neg, Value::Currency(c)) => c.negated().map(Value::Currency),
+        (UnOp::Neg, Value::Date(d)) => typed(-d, 4),
         (UnOp::Neg, other) => {
             let (x, _) = num_operand(other)?;
             Ok(Value::Double(-x))
@@ -181,7 +325,36 @@ pub fn unary(op: UnOp, v: &Value) -> R<Value> {
 /// Compares two values: numbers numerically, strings by code (or ignoring case with
 /// `Option Compare Text`); a number is less than a string that isn't one.
 pub fn compare(a: &Value, b: &Value, text: bool) -> R<Ordering> {
-    let num = |v: &Value| matches!(v, Value::Int(_) | Value::Long(_) | Value::Double(_) | Value::Date(_) | Value::Bool(_));
+    if matches!(a, Value::Decimal(_)) || matches!(b, Value::Decimal(_)) {
+        return Ok(a.to_decimal()?.cmp(&b.to_decimal()?));
+    }
+    if (matches!(a, Value::Currency(_)) || matches!(b, Value::Currency(_))) && !matches!(a, Value::Date(_)) && !matches!(b, Value::Date(_)) {
+        return Ok(a.to_currency()?.cmp(&b.to_currency()?));
+    }
+    if (matches!(a, Value::LongLong(_)) || matches!(b, Value::LongLong(_)))
+        && !matches!(a, Value::Single(_) | Value::Double(_) | Value::Date(_) | Value::Str(_))
+        && !matches!(b, Value::Single(_) | Value::Double(_) | Value::Date(_) | Value::Str(_))
+    {
+        return Ok(a.to_wide()?.cmp(&b.to_wide()?));
+    }
+    if matches!((a, b), (Value::Single(_), Value::Double(_)) | (Value::Double(_), Value::Single(_))) {
+        return a.to_single()?.partial_cmp(&b.to_single()?).ok_or(VbaError::new(6));
+    }
+    let num = |v: &Value| {
+        matches!(
+            v,
+            Value::Single(_)
+                | Value::LongLong(_)
+                | Value::Decimal(_)
+                | Value::Byte(_)
+                | Value::Int(_)
+                | Value::Long(_)
+                | Value::Double(_)
+                | Value::Currency(_)
+                | Value::Date(_)
+                | Value::Bool(_)
+        )
+    };
     match (a, b) {
         (Value::Str(x), Value::Str(y)) => Ok(str_cmp(x, y, text)),
         (Value::Empty, Value::Str(y)) => Ok(str_cmp("", y, text)),

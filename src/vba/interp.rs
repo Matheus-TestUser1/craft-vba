@@ -6,17 +6,54 @@
 //! never a hang), and calls nest at most [`MAX_DEPTH`] deep.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use serde_json::json;
 
 use super::ast::*;
 use super::builtins;
+use super::currency::Currency;
 use super::ops;
 use super::value::{Array, Obj, R, Value, VbaError};
 use crate::host::Host;
 use crate::model::{App, Model};
+
+mod binary;
+#[cfg(test)]
+mod byte_tests;
+#[cfg(test)]
+mod contracts_tests;
+#[cfg(test)]
+mod currency_tests;
+mod debug_eval;
+mod debugger;
+mod dynamic;
+mod erase;
+mod expression_types;
+#[cfg(test)]
+mod io_tests;
+mod locks;
+#[cfg(test)]
+mod numeric_tests;
+#[cfg(test)]
+mod single_tests;
+mod variant;
+#[cfg(test)]
+mod variant_context_tests;
+use locks::{ArrayLease, ElementRef, slot_value, state_type_name};
+#[cfg(test)]
+mod erase_tests;
+mod events;
+mod fixed;
+mod flow;
+mod interfaces;
+#[cfg(test)]
+mod language_tests;
+mod native;
+mod records;
+#[cfg(test)]
+mod udt_array_tests;
 
 pub const MAX_STEPS: u64 = 20_000_000;
 pub const MAX_DEPTH: usize = 200;
@@ -53,21 +90,31 @@ impl Failure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty {
     Variant,
+    Byte,
     Integer,
     Long,
+    LongLong,
+    Single,
     Double,
+    Currency,
     String,
     Boolean,
     Date,
     Object,
+    Record,
 }
 
 fn ty_of(name: Option<&str>) -> Ty {
     match name.map(str::to_ascii_lowercase).as_deref() {
         None | Some("variant") => Ty::Variant,
-        Some("integer" | "byte") => Ty::Integer,
-        Some("long" | "longlong" | "longptr") => Ty::Long,
-        Some("double" | "single" | "currency" | "decimal") => Ty::Double,
+        Some("byte") => Ty::Byte,
+        Some("integer") => Ty::Integer,
+        Some("long" | "vbcalltype" | "vba.vbcalltype" | "xlcharttype" | "xlrowcol" | "xllegendposition" | "xlaxisgroup") => Ty::Long,
+        Some("longptr") if usize::BITS == 32 => Ty::Long,
+        Some("longlong" | "longptr") => Ty::LongLong,
+        Some("single") => Ty::Single,
+        Some("double") => Ty::Double,
+        Some("currency") => Ty::Currency,
         Some("string") => Ty::String,
         Some("boolean") => Ty::Boolean,
         Some("date") => Ty::Date,
@@ -78,48 +125,91 @@ fn ty_of(name: Option<&str>) -> Ty {
 fn default_of(t: Ty) -> Value {
     match t {
         Ty::Variant => Value::Empty,
+        Ty::Byte => Value::Byte(0),
         Ty::Integer => Value::Int(0),
         Ty::Long => Value::Long(0),
+        Ty::LongLong => Value::LongLong(0),
+        Ty::Single => Value::Single(0.0),
         Ty::Double => Value::Double(0.0),
+        Ty::Currency => Value::Currency(Currency::default()),
         Ty::String => Value::str(""),
         Ty::Boolean => Value::Bool(false),
         Ty::Date => Value::Date(0.0),
         Ty::Object => Value::Nothing,
+        Ty::Record => Value::Empty,
     }
 }
 
 fn coerce(t: Ty, v: Value) -> R<Value> {
     Ok(match (t, v) {
         (Ty::Variant, Value::Array(a)) => Value::Array(Rc::new(RefCell::new(a.borrow().clone()))),
+        (Ty::Record, v @ Value::Record(_)) => v,
+        (Ty::Record, _) | (Ty::Variant, Value::Record(_)) => return Err(VbaError::new(13)),
         (Ty::Variant, v) => v,
         (Ty::Object, v @ (Value::Object(_) | Value::Nothing)) => v,
         (Ty::Object, _) => return Err(VbaError::new(13)),
-        (_, Value::Array(_) | Value::Object(_) | Value::Nothing) => return Err(VbaError::new(13)),
+        (Ty::String, v @ Value::Str(_)) => v,
+        (Ty::String, v @ Value::Array(_)) => Value::str(v.to_str()?),
+        (_, Value::Array(_) | Value::Object(_) | Value::Record(_) | Value::Nothing) => return Err(VbaError::new(13)),
+        (Ty::Byte, v) => Value::Byte(v.to_byte()?),
         (Ty::Integer, v) => Value::Int(v.to_i16()?),
         (Ty::Long, v) => Value::Long(v.to_i32()?),
+        (Ty::LongLong, v) => Value::LongLong(v.to_wide()?),
+        (Ty::Single, v) => Value::Single(v.to_single()?),
         (Ty::Double, v) => Value::Double(v.to_f64()?),
+        (Ty::Currency, v) => Value::Currency(v.to_currency()?),
         (Ty::String, v) => Value::str(v.to_str()?),
         (Ty::Boolean, v) => Value::Bool(v.to_bool()?),
-        (Ty::Date, v) => Value::Date(v.to_f64()?),
+        (Ty::Date, v) => super::dates::convert(&v)?,
     })
 }
 
 /// A variable: its value and declared type (an array's element type).
-struct Var {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Var {
+    element: Option<ElementRef>,
+    fixed_len: Option<usize>,
+    event_order: Option<u64>,
+    record_field: bool,
     value: Value,
     ty: Ty,
     /// Declared as an array (`Dim a()`, `Dim a(1 To 3)`): it takes arrays whatever `ty` is.
     array: bool,
+    dynamic_array: bool,
+    auto_new: Option<String>,
+    declared: Option<String>,
 }
 
-type Slot = Rc<RefCell<Var>>;
+pub(super) type Slot = Rc<RefCell<Var>>;
 
 fn slot(value: Value, ty: Ty) -> Slot {
-    Rc::new(RefCell::new(Var { value, ty, array: false }))
+    Rc::new(RefCell::new(Var {
+        fixed_len: None,
+        event_order: None,
+        record_field: false,
+        element: None,
+        value,
+        ty,
+        array: false,
+        dynamic_array: false,
+        auto_new: None,
+        declared: None,
+    }))
 }
 
 fn array_slot(value: Value, ty: Ty) -> Slot {
-    Rc::new(RefCell::new(Var { value, ty, array: true }))
+    Rc::new(RefCell::new(Var {
+        fixed_len: None,
+        event_order: None,
+        record_field: false,
+        element: None,
+        value,
+        ty,
+        array: true,
+        dynamic_array: false,
+        auto_new: None,
+        declared: None,
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,15 +220,18 @@ enum OnErr {
 }
 
 struct Frame {
+    array_locks: Vec<ArrayLease>,
     module: usize,
+    procedure: usize,
+    is_static: bool,
+    instance: Option<u64>,
     locals: HashMap<String, Slot>,
     consts: HashMap<String, Value>,
-    with: Vec<Value>,
+    with: Vec<(Value, expression_types::Shape)>,
     on_error: OnErr,
     /// Inside the error handler (a second error isn't caught by it).
     handling: bool,
-    /// The top-level statement where the handled error happened (Resume Next continues after it).
-    resume_at: usize,
+    gosub_depth: usize,
     line: u32,
 }
 
@@ -148,15 +241,20 @@ enum Flow {
     Exit(ExitKind),
     GoTo(String),
     ResumeNext,
+    Resume,
+    ResumeLabel(String),
+    Return,
     End,
 }
 
 /// An error on its way out: the error, and whether a handler may catch it.
+#[derive(Debug)]
 struct Fail {
     err: VbaError,
     line: u32,
     module: usize,
     fatal: bool,
+    debug_seen: bool,
 }
 
 type X<T> = Result<T, Fail>;
@@ -165,29 +263,50 @@ type X<T> = Result<T, Fail>;
 #[derive(Clone)]
 enum ArgVal {
     Ref(Slot),
+    ArrayRef(Slot, Vec<ArrayLease>),
     Val(Value),
 }
 
 impl ArgVal {
     fn value(&self) -> Value {
         match self {
-            ArgVal::Ref(s) => s.borrow().value.clone(),
+            ArgVal::Ref(s) | ArgVal::ArrayRef(s, _) => slot_value(s),
             ArgVal::Val(v) => v.clone(),
         }
     }
 }
 
 pub struct Interp<'a> {
+    native_sleep: u32,
+    next_event: u64,
+    record_bytes: usize,
+    record_budget: usize,
+    control_depth: usize,
+    debugger: Option<debugger::Debugger>,
+    debug_limit: Option<u64>,
     prog: &'a Program,
     host: &'a mut dyn Host,
     /// The host application's objects (Excel's, PowerPoint's).
     pub model: Model,
     globals: Vec<HashMap<String, Slot>>,
+    statics: HashMap<(Option<u64>, usize, usize, String), Slot>,
+    forms: Vec<(String, Vec<String>)>,
     frames: Vec<Frame>,
     steps: u64,
     err: (i32, String, String),
     rnd: u64,
     const_depth: u32,
+    pub modal_supported: bool,
+    pub cooperative_events: bool,
+    classes: BTreeSet<usize>,
+    instances: BTreeMap<u64, classes::Instance>,
+    next_instance: u64,
+    eval_depth: usize,
+    default_depth: usize,
+    collecting_classes: bool,
+    documents: BTreeMap<usize, documents::Document>,
+    document_event_depth: usize,
+    initialization_error: Option<VbaError>,
 }
 
 const COMPILE: i32 = -1;
@@ -207,37 +326,88 @@ impl<'a> Interp<'a> {
     /// An interpreter with `app`'s objects.
     pub fn for_app(prog: &'a Program, host: &'a mut dyn Host, app: App) -> Interp<'a> {
         let mut globals = Vec::new();
+        let mut remaining = 100_000usize;
+        let mut initialization_error = None;
         for m in &prog.modules {
             let mut vars = HashMap::new();
-            for (d, _) in &m.vars {
+            if m.vars.len() > remaining {
+                initialization_error = Some(VbaError::with(7, "Too many module variables"));
+            }
+            for (d, _) in m.vars.iter().take(remaining) {
                 let ty = ty_of(d.ty.as_deref());
                 let value = match &d.dims {
                     Some(_) => Value::Empty,
                     None => default_of(ty),
                 };
-                vars.insert(d.name.to_ascii_lowercase(), if d.dims.is_some() { array_slot(value, ty) } else { slot(value, ty) });
+                let cell = if d.dims.is_some() { array_slot(value, ty) } else { slot(value, ty) };
+                cell.borrow_mut().dynamic_array = d.dims.as_ref().is_some_and(Vec::is_empty);
+                cell.borrow_mut().declared = d.ty.as_ref().map(|n| if n.eq_ignore_ascii_case("LongPtr") { state_type_name(ty).into() } else { n.clone() });
+                cell.borrow_mut().event_order = d.with_events.then_some(0);
+                if d.new_object {
+                    cell.borrow_mut().auto_new = d.ty.clone();
+                }
+                vars.insert(d.name.to_ascii_lowercase(), cell);
             }
+            remaining = remaining.saturating_sub(m.vars.len());
             globals.push(vars);
         }
         let mut it = Interp {
+            native_sleep: 1000,
+            next_event: 1,
+            record_bytes: 8 << 20,
+            record_budget: 100_000,
+            control_depth: 0,
+            debugger: None,
+            debug_limit: None,
             prog,
             host,
             model: Model::new(app),
             globals,
+            statics: HashMap::new(),
+            forms: Vec::new(),
             frames: Vec::new(),
             steps: 0,
             err: (0, String::new(), String::new()),
-            rnd: 0x2545_F491_4F6C_DD1D,
+            rnd: super::random::DEFAULT,
             const_depth: 0,
+            modal_supported: false,
+            cooperative_events: false,
+            classes: BTreeSet::new(),
+            instances: BTreeMap::new(),
+            next_instance: 1,
+            eval_depth: 0,
+            default_depth: 0,
+            collecting_classes: false,
+            documents: BTreeMap::new(),
+            document_event_depth: 0,
+            initialization_error,
         };
         // Module arrays with bounds (Dim a(1 To 10) at module level).
-        for (mi, m) in prog.modules.iter().enumerate() {
+        if it.initialization_error.is_some() {
+            return it;
+        }
+        let mut elements = 0usize;
+        'modules: for (mi, m) in prog.modules.iter().enumerate() {
             for (d, _) in &m.vars {
+                if it.declared_ty(mi, d.ty.as_deref()).is_ok_and(|ty| ty == Ty::Record || ty != ty_of(d.ty.as_deref())) {
+                    continue;
+                }
                 if let Some(dims) = &d.dims
                     && !dims.is_empty()
                     && let Ok(bounds) = it.const_bounds(mi, dims)
-                    && let Ok(a) = Array::new(bounds)
                 {
+                    let count = bounds.iter().try_fold(1usize, |n, (lo, hi)| {
+                        hi.checked_sub(*lo).and_then(|n| n.checked_add(1)).and_then(|n| usize::try_from(n).ok()).and_then(|len| n.checked_mul(len))
+                    });
+                    let Some(total) = count.and_then(|n| elements.checked_add(n)).filter(|n| *n <= 1_000_000) else {
+                        it.initialization_error = Some(VbaError::with(7, "Module arrays exceed one million elements"));
+                        break 'modules;
+                    };
+                    elements = total;
+                    let Ok(a) = Array::new(bounds) else {
+                        it.initialization_error = Some(VbaError::new(9));
+                        break 'modules;
+                    };
                     let ty = ty_of(d.ty.as_deref());
                     let mut a = a;
                     a.data.iter_mut().for_each(|x| *x = default_of(ty));
@@ -246,6 +416,9 @@ impl<'a> Interp<'a> {
                     }
                 }
             }
+        }
+        if let Err(f) = it.initialize_records() {
+            it.initialization_error = Some(f.err);
         }
         it
     }
@@ -291,7 +464,13 @@ impl<'a> Interp<'a> {
 
     /// Runs a procedure with arguments (a ribbon button's macro gets the button).
     pub fn run_with(&mut self, module: usize, proc: usize, args: Vec<Value>) -> Result<(), Failure> {
-        let r = self.call_proc(module, proc, args.into_iter().map(ArgVal::Val).collect(), Vec::new());
+        let r = self.call_proc(module, proc, args.into_iter().map(ArgVal::Val).collect(), Vec::new()).and_then(|v| {
+            self.collect_classes()?;
+            Ok(v)
+        });
+        self.complete_run(r, module)
+    }
+    fn complete_run(&mut self, r: X<Value>, module: usize) -> Result<(), Failure> {
         let flushed = self.model.flush(self.host);
         let failure = |me: &Interp, f: Fail| Failure {
             number: if f.err.number == COMPILE { 0 } else { f.err.number },
@@ -301,8 +480,17 @@ impl<'a> Interp<'a> {
             compile: f.err.number == COMPILE,
         };
         match r {
-            Ok(_) => flushed.map_err(|e| failure(self, Fail { err: e, line: 0, module, fatal: true })),
-            Err(f) if f.err.number == END => flushed.map_err(|e| failure(self, Fail { err: e, line: 0, module, fatal: true })),
+            Ok(_) => flushed.map_err(|e| failure(self, Fail { err: e, line: 0, module, fatal: true, debug_seen: false })),
+            Err(f) if f.err.number == END => {
+                for (name, _) in &self.forms {
+                    let _ = self.host.call("host/userform", json!({"form":name,"op":"call","member":"unload"}));
+                }
+                let fresh = Interp::for_app(self.prog, self.host, self.model.app());
+                self.globals = fresh.globals;
+                self.statics.clear();
+                self.instances.clear();
+                flushed.map_err(|e| failure(self, Fail { err: e, line: 0, module, fatal: true, debug_seen: false }))
+            }
             Err(f) => Err(failure(self, f)),
         }
     }
@@ -318,7 +506,7 @@ impl<'a> Interp<'a> {
     fn fail(&self, err: VbaError) -> Fail {
         let (line, module) = self.frames.last().map(|f| (f.line, f.module)).unwrap_or((0, 0));
         let fatal = err.number == COMPILE;
-        Fail { err, line, module, fatal }
+        Fail { err, line, module, fatal, debug_seen: false }
     }
 
     fn x<T>(&self, r: R<T>) -> X<T> {
@@ -337,17 +525,21 @@ impl<'a> Interp<'a> {
     // ------------------------------------------------------------ names
 
     fn lookup(&self, name: &str) -> Option<Slot> {
+        self.lookup_at(name, self.frames.len().checked_sub(1)?)
+    }
+    pub(super) fn lookup_at(&self, name: &str, frame: usize) -> Option<Slot> {
         let key = name.to_ascii_lowercase();
-        let f = self.frames.last()?;
+        let f = self.frames.get(frame)?;
         if let Some(s) = f.locals.get(&key) {
             return Some(s.clone());
         }
-        if let Some(s) = self.globals.get(f.module).and_then(|g| g.get(&key)) {
+        let members = if let Some(id) = f.instance { self.instances.get(&id).map(|i| &i.vars) } else { self.globals.get(f.module) };
+        if let Some(s) = members.and_then(|g| g.get(&key)) {
             return Some(s.clone());
         }
         // Public variables of the other modules.
         for (mi, m) in self.prog.modules.iter().enumerate() {
-            if mi != f.module && m.vars.iter().any(|(d, public)| *public && d.name.eq_ignore_ascii_case(name)) {
+            if mi != f.module && !self.classes.contains(&mi) && m.vars.iter().any(|(d, public)| *public && d.name.eq_ignore_ascii_case(name)) {
                 return self.globals.get(mi).and_then(|g| g.get(&key)).cloned();
             }
         }
@@ -369,9 +561,16 @@ impl<'a> Interp<'a> {
                     .find_map(|(mi, m)| m.consts.iter().find(|(n, _, public)| *public && n.eq_ignore_ascii_case(name)).map(|(_, e, _)| (mi, e)))
             });
         if let Some((mi, e)) = found {
-            return self.const_value(mi, e).map(Some);
+            return self.typed_const_value(mi, "", name, e).map(Some);
         }
         Ok(builtins::constant(name).or_else(|| self.model.constant(name)))
+    }
+
+    fn typed_const_value(&mut self, module: usize, scope: &str, name: &str, e: &Expr) -> X<Value> {
+        let ty =
+            self.prog.modules.get(module).and_then(|m| m.const_types.get(&format!("{}.{}", scope.to_ascii_lowercase(), name.to_ascii_lowercase()))).cloned();
+        let v = self.const_value(module, e)?;
+        if let Some(ty) = ty { self.x(coerce(ty_of(Some(&ty)), v)) } else { Ok(v) }
     }
 
     /// A module constant's value (constants are literals, other constants and operators).
@@ -384,6 +583,9 @@ impl<'a> Interp<'a> {
         let r = (|| -> X<Value> {
             Ok(match e {
                 Expr::Num(n, int) => num_literal(*n, *int),
+                Expr::Currency(c) => Value::Currency(*c),
+                Expr::Single(n) => Value::Single(*n),
+                Expr::Wide(n) => Value::LongLong(*n),
                 Expr::Str(s) => Value::str(s.as_str()),
                 Expr::Bool(b) => Value::Bool(*b),
                 Expr::Nothing => Value::Nothing,
@@ -394,17 +596,24 @@ impl<'a> Interp<'a> {
                     let prog: &'a Program = self.prog;
                     let local = prog.modules.get(module).and_then(|m| m.consts.iter().find(|(c, _, _)| c.eq_ignore_ascii_case(n)).map(|(_, e, _)| e));
                     match local {
-                        Some(e) => self.const_value(module, e)?,
+                        Some(e) => self.typed_const_value(module, "", n, e)?,
                         None => self.constant(n)?.ok_or_else(|| self.fail(compile_err(format!("Constant expression required ({n})"))))?,
                     }
                 }
+                Expr::Member(obj, member) => {
+                    let Expr::Name(name) = &**obj else { return Err(self.fail(compile_err("Constant expression required"))) };
+                    self.enum_member_in(module, name, member)?.ok_or_else(|| self.fail(compile_err("Unknown enum member")))?
+                }
                 Expr::Unary(op, a) => {
+                    let declared = self.constant_shape(module, a, 0, self.frames.len().saturating_sub(1))?.context();
                     let a = self.const_value(module, a)?;
-                    self.x(ops::unary(*op, &a))?
+                    self.x(super::ops_context::unary(*op, &a, declared))?
                 }
                 Expr::Binary(op, a, b) => {
+                    let at = self.constant_shape(module, a, 0, self.frames.len().saturating_sub(1))?.context();
+                    let bt = self.constant_shape(module, b, 0, self.frames.len().saturating_sub(1))?.context();
                     let (a, b) = (self.const_value(module, a)?, self.const_value(module, b)?);
-                    self.x(ops::binary(*op, &a, &b, false))?
+                    self.x(super::ops_context::binary(*op, &a, &b, at, bt, false))?
                 }
                 Expr::Call(f, args) => {
                     // A few functions are fine in constants in practice (Chr, RGB).
@@ -426,9 +635,46 @@ impl<'a> Interp<'a> {
         r
     }
 
+    /// Registers host-validated text designers. No workbook can invent a host object by name.
+    pub fn register_forms(&mut self, inventory: &serde_json::Value) {
+        self.forms = inventory
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(32)
+            .filter_map(|f| {
+                let name = f.get("name")?.as_str()?.to_string();
+                let controls = f.get("controls")?.as_array()?.iter().take(256).filter_map(|c| c.as_str().map(str::to_string)).collect();
+                Some((name, controls))
+            })
+            .collect();
+    }
+
+    fn form_value(&self, name: &str) -> Option<Value> {
+        if let Some((form, _)) = self.forms.iter().find(|(f, _)| f.eq_ignore_ascii_case(name)) {
+            return Some(crate::userforms::form(form));
+        }
+        let module = self.module()?;
+        let (form, controls) = self.forms.iter().find(|(f, _)| f.eq_ignore_ascii_case(&module.name))?;
+        if name.eq_ignore_ascii_case("Me") {
+            return Some(crate::userforms::form(form));
+        }
+        if name.eq_ignore_ascii_case("Controls") {
+            return Some(Value::Object(Obj::Form(crate::userforms::FormObject {
+                name: form.as_str().into(),
+                control: None,
+                collection: Some("controls".into()),
+            })));
+        }
+        controls.iter().find(|c| c.eq_ignore_ascii_case(name)).map(|c| crate::userforms::control(form, c))
+    }
+
     /// The procedure called `name`: in this module, else a public one elsewhere.
     fn find_proc(&self, name: &str) -> Option<(usize, usize)> {
-        let here = self.frames.last().map(|f| f.module)?;
+        self.find_proc_at(name, self.frames.len().checked_sub(1)?)
+    }
+    pub(super) fn find_proc_at(&self, name: &str, frame: usize) -> Option<(usize, usize)> {
+        let here = self.frames.get(frame).map(|f| f.module)?;
         let in_module = |mi: usize, public_only: bool| {
             self.prog.modules.get(mi).and_then(|m| {
                 m.procs.iter().position(|p| {
@@ -440,7 +686,7 @@ impl<'a> Interp<'a> {
             return Some((here, p));
         }
         // `Module1.Proc` is reached through the member path; plain names look in the others.
-        (0..self.prog.modules.len()).filter(|m| *m != here).find_map(|m| in_module(m, true).map(|p| (m, p)))
+        (0..self.prog.modules.len()).filter(|m| *m != here && !self.classes.contains(m)).find_map(|m| in_module(m, true).map(|p| (m, p)))
     }
 
     fn module_index(&self, name: &str) -> Option<usize> {
@@ -450,10 +696,55 @@ impl<'a> Interp<'a> {
     /// A global object: the language's own (`Err`, `Debug`), or one the host's model answers
     /// for (`Application`, `ActiveSheet`, `Range`, `ActivePresentation`).
     fn global(&mut self, name: &str, args: &[Value]) -> X<Option<Value>> {
+        if name.eq_ignore_ascii_case("DoEvents") {
+            self.pump_document_events()?;
+            let flushed = self.model.flush(self.host);
+            self.x(flushed)?;
+            if self.cooperative_events {
+                self.host.call("host/doEvents", json!({})).map_err(|e| self.fail(VbaError::with(1004, e.message)))?;
+            } else {
+                std::thread::yield_now();
+            }
+            return Ok(Some(Value::Int(0)));
+        }
+        if args.is_empty() {
+            let form_constant = match name.to_ascii_lowercase().as_str() {
+                "fmmultiselectsingle" => Some(0),
+                "fmmultiselectmulti" => Some(1),
+                "fmmultiselectextended" => Some(2),
+                _ => None,
+            };
+            if let Some(n) = form_constant {
+                return Ok(Some(Value::Int(n)));
+            }
+        }
+        if name.eq_ignore_ascii_case("vbModeless") {
+            return Ok(Some(Value::Int(0)));
+        }
+        if name.eq_ignore_ascii_case("vbModal") {
+            return Ok(Some(Value::Int(1)));
+        }
+        if args.is_empty()
+            && let Some(mi) = self.module_index(name)
+            && let Some(value) = self.document_value(mi)
+        {
+            return Ok(Some(value));
+        }
+        if let Some(form) = self.form_value(name) {
+            return Ok(Some(form));
+        }
         match name.to_ascii_lowercase().as_str() {
             "err" if args.is_empty() => Ok(Some(Value::Object(Obj::Err))),
             "debug" => Ok(Some(Value::Object(Obj::Debug))),
             _ => {
+                if matches!(name.to_ascii_lowercase().as_str(), "range" | "cells" | "rows" | "columns" | "listobjects" | "chartobjects")
+                    && let Some(mi) = self.frames.last().map(|f| f.module)
+                    && matches!(self.documents.get(&mi), Some(documents::Document::Sheet(_)))
+                    && let Some(Value::Object(object)) = self.document_value(mi)
+                {
+                    let value = self.model.member(self.host, &object, name, args, &[]);
+                    return self.x(value).map(Some);
+                }
                 let v = self.model.global(self.host, name, args);
                 self.x(v)
             }
@@ -464,31 +755,61 @@ impl<'a> Interp<'a> {
 
     fn tick(&mut self) -> X<()> {
         self.steps += 1;
+        if self.debug_limit.is_some_and(|n| self.steps > n) {
+            let mut f = self.fail(VbaError::with(0, "Immediate command exceeded 100,000 steps; canceling the debug run"));
+            f.fatal = true;
+            return Err(f);
+        }
         if self.steps > MAX_STEPS {
             return Err(Fail {
                 err: VbaError::with(0, "The macro ran too long (more than 20,000,000 steps) and was stopped"),
                 line: self.frames.last().map(|f| f.line).unwrap_or(0),
                 module: self.frames.last().map(|f| f.module).unwrap_or(0),
                 fatal: true,
+                debug_seen: false,
             });
         }
+        self.debug_tick()?;
         Ok(())
     }
 
     fn eval(&mut self, e: &Expr) -> X<Value> {
+        self.eval_depth += 1;
+        let result = self.eval_inner(e);
+        self.eval_depth = self.eval_depth.saturating_sub(1);
+        result
+    }
+    fn eval_inner(&mut self, e: &Expr) -> X<Value> {
         match e {
             Expr::Num(n, int) => Ok(num_literal(*n, *int)),
+            Expr::Currency(c) => Ok(Value::Currency(*c)),
+            Expr::Single(n) => Ok(Value::Single(*n)),
+            Expr::Wide(n) => Ok(Value::LongLong(*n)),
             Expr::Str(s) => Ok(Value::str(s.as_str())),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Nothing => Ok(Value::Nothing),
             Expr::Empty => Ok(Value::Empty),
             Expr::Null => Ok(Value::Null),
-            Expr::New(t) => match t.to_ascii_lowercase().as_str() {
-                "collection" => Ok(Value::Object(Obj::Collection(Rc::new(RefCell::new(Vec::new()))))),
-                _ => Err(self.fail(VbaError::with(429, format!("Can't create a {t} (class modules and libraries aren't supported yet)")))),
-            },
+            Expr::TypeOf(object, name) => {
+                if !self.module_index(name).is_some_and(|mi| self.classes.contains(&mi)) {
+                    return Err(self.fail(compile_err("TypeOf requires a project class or interface")));
+                }
+                match self.eval(object)? {
+                    Value::Nothing => Ok(Value::Bool(false)),
+                    Value::Object(Obj::Class(c)) => Ok(Value::Bool(self.class_supports(&c.name, name))),
+                    Value::Object(_) => Ok(Value::Bool(false)),
+                    _ => Err(self.fail(VbaError::new(424))),
+                }
+            }
+            Expr::New(t) => self.new_object(t),
             Expr::Name(n) => self.name_value(n),
             Expr::Member(obj, m) => {
+                if let Expr::Name(namespace) = &**obj
+                    && self.lookup(namespace).is_none()
+                    && let Some(value) = self.enum_member(namespace, m)?
+                {
+                    return Ok(value);
+                }
                 // `Module1.Proc` and `Module1.Variable`.
                 if let Expr::Name(modname) = &**obj
                     && self.lookup(modname).is_none()
@@ -505,18 +826,21 @@ impl<'a> Interp<'a> {
             }
             Expr::Call(callee, args) => self.call_expr(callee, args),
             Expr::Unary(op, a) => {
+                let declared = self.expression_context(a, 0, self.frames.len().saturating_sub(1))?;
                 let a = self.eval_value(a)?;
-                self.x(ops::unary(*op, &a))
+                self.x(super::ops_context::unary(*op, &a, declared))
             }
             Expr::Binary(op, a, b) => {
                 if *op == BinOp::Is {
                     let (a, b) = (self.eval(a)?, self.eval(b)?);
                     return self.x(ops::binary(*op, &a, &b, false));
                 }
+                let at = self.expression_context(a, 0, self.frames.len().saturating_sub(1))?;
+                let bt = self.expression_context(b, 0, self.frames.len().saturating_sub(1))?;
                 let a = self.eval_value(a)?;
                 let b = self.eval_value(b)?;
                 let text = self.compare_text();
-                self.x(ops::binary(*op, &a, &b, text))
+                self.x(super::ops_context::binary(*op, &a, &b, at, bt, text))
             }
         }
     }
@@ -529,6 +853,19 @@ impl<'a> Interp<'a> {
 
     fn deref(&mut self, v: Value) -> X<Value> {
         match v {
+            Value::Object(Obj::Class(c)) => {
+                if self.default_depth >= 32 {
+                    return Err(self.fail(VbaError::new(28)));
+                }
+                self.default_depth += 1;
+                let result = (|| {
+                    let name = self.class_default(&c)?;
+                    let value = self.class_member(&c, &name, Vec::new(), Vec::new())?;
+                    self.deref(value)
+                })();
+                self.default_depth = self.default_depth.saturating_sub(1);
+                result
+            }
             Value::Object(o) if o.is_host() => {
                 let r = self.model.default_value(self.host, &o);
                 self.x(r)
@@ -541,18 +878,40 @@ impl<'a> Interp<'a> {
     }
 
     fn with_object(&self) -> X<Value> {
-        self.frames.last().and_then(|f| f.with.last().cloned()).ok_or_else(|| self.fail(compile_err("Invalid or unqualified reference")))
+        self.frames.last().and_then(|f| f.with.last().map(|(v, _)| v.clone())).ok_or_else(|| self.fail(compile_err("Invalid or unqualified reference")))
     }
 
     fn name_value(&mut self, n: &str) -> X<Value> {
+        if n.eq_ignore_ascii_case("Me")
+            && let Some(id) = self.frames.last().and_then(|f| f.instance)
+        {
+            return self.class_value(id);
+        }
+        if n.eq_ignore_ascii_case("Me")
+            && let Some(mi) = self.frames.last().map(|f| f.module)
+            && let Some(value) = self.document_value(mi)
+        {
+            return Ok(value);
+        }
+        if let Some(form) = self.form_value(n) {
+            return Ok(form);
+        }
         if let Some(s) = self.lookup(n) {
-            return Ok(s.borrow().value.clone());
+            return self.read_slot(&s);
         }
         if let Some(v) = self.constant(n)? {
             return Ok(v);
         }
         if let Some((m, p)) = self.find_proc(n) {
             return self.call_proc(m, p, Vec::new(), Vec::new());
+        }
+        if let Some((module, decl)) = self.find_native(n)? {
+            return self.call_native(module, &decl, &[]);
+        }
+        if n.eq_ignore_ascii_case("FreeFile")
+            && let Some(value) = self.file_intrinsic(n, &[])?
+        {
+            return Ok(value);
         }
         if let Some(v) = self.global(n, &[])? {
             return Ok(v);
@@ -563,17 +922,28 @@ impl<'a> Interp<'a> {
         if self.module().is_some_and(|m| m.option_explicit) {
             return Err(self.fail(compile_err(format!("Variable not defined ({n})"))));
         }
-        Ok(Value::Empty)
+        let s = self.var(n)?;
+        self.read_slot(&s)
     }
 
     fn module_member(&mut self, mi: usize, m: &str, args: Vec<ArgVal>) -> X<Value> {
+        if self.classes.contains(&mi) {
+            return Err(self.fail(VbaError::new(424)));
+        }
         let prog: &'a Program = self.prog;
         let module = prog.modules.get(mi).ok_or_else(|| self.fail(VbaError::new(438)))?;
         if let Some(p) = module.procs.iter().position(|p| p.name.eq_ignore_ascii_case(m)) {
             return self.call_proc(mi, p, args, Vec::new());
         }
-        if let Some(s) = self.globals.get(mi).and_then(|g| g.get(&m.to_ascii_lowercase())) {
-            return Ok(s.borrow().value.clone());
+        if let Some(decl) = module.declares.iter().find(|d| d.public && d.name.eq_ignore_ascii_case(m)) {
+            return self.call_native_values(mi, decl, args);
+        }
+        if let Some(s) = self.globals.get(mi).and_then(|g| g.get(&m.to_ascii_lowercase())).cloned() {
+            return self.read_slot(&s);
+        }
+        if self.forms.iter().any(|(f, _)| f.eq_ignore_ascii_case(&module.name)) {
+            let object = crate::userforms::form(&module.name);
+            return self.member(object, m, args.iter().map(ArgVal::value).collect(), Vec::new());
         }
         // A document module is also the document (`ThisDocument.Content`, `ThisWorkbook.Sheets`).
         if let Some(o) = self.global(&module.name, &[])? {
@@ -605,13 +975,30 @@ impl<'a> Interp<'a> {
         let mut pos = Vec::new();
         let mut named = Vec::new();
         for a in args {
-            let v = match &a.value {
-                Some(Expr::Name(n)) => match self.lookup(n) {
-                    Some(s) => ArgVal::Ref(s),
-                    None => ArgVal::Val(self.eval(&Expr::Name(n.clone()))?),
-                },
-                Some(e) => ArgVal::Val(self.eval(e)?),
-                None => ArgVal::Val(Value::Missing),
+            let reference = if let Some(e) = &a.value { self.array_reference(e)? } else { None };
+            let v = if let Some((s, leases)) = reference {
+                self.read_slot(&s)?;
+                if leases.is_empty() { ArgVal::Ref(s) } else { ArgVal::ArrayRef(s, leases) }
+            } else {
+                match &a.value {
+                    Some(Expr::Name(n)) => match self.lookup(n) {
+                        Some(s) => {
+                            self.read_slot(&s)?;
+                            ArgVal::Ref(s)
+                        }
+                        None => ArgVal::Val(self.eval(&Expr::Name(n.clone()))?),
+                    },
+                    Some(Expr::Member(obj, name)) => {
+                        let value = self.eval(obj)?;
+                        if let Value::Record(r) = value {
+                            ArgVal::Ref(r.fields.get(&name.to_ascii_lowercase()).ok_or_else(|| self.fail(compile_err("Unknown Type field")))?.clone())
+                        } else {
+                            ArgVal::Val(self.member(value, name, Vec::new(), Vec::new())?)
+                        }
+                    }
+                    Some(e) => ArgVal::Val(self.eval(e)?),
+                    None => ArgVal::Val(Value::Missing),
+                }
             };
             match &a.name {
                 Some(n) => named.push((n.clone(), v)),
@@ -632,7 +1019,7 @@ impl<'a> Interp<'a> {
         match callee {
             Expr::Name(n) => {
                 if let Some(s) = self.lookup(n) {
-                    let v = s.borrow().value.clone();
+                    let v = self.read_slot(&s)?;
                     let (vals, _) = self.eval_args(args)?;
                     return match v {
                         Value::Array(a) => self.index_array(&a, &vals),
@@ -644,14 +1031,37 @@ impl<'a> Interp<'a> {
                     let (pos, named) = self.proc_args(args)?;
                     return self.call_proc(m, p, pos, named);
                 }
+                if let Some((module, decl)) = self.find_native(n)? {
+                    return self.call_native(module, &decl, args);
+                }
+                if let Some(v) = self.file_intrinsic(n, args)? {
+                    return Ok(v);
+                }
+                if let Some(v) = self.variant_intrinsic(n, args)? {
+                    return Ok(v);
+                }
+
+                if n.eq_ignore_ascii_case("DoEvents") && !args.is_empty() {
+                    return Err(self.fail(VbaError::new(450)));
+                }
                 let (vals, named) = self.eval_args(args)?;
                 if let Some(v) = self.special(n, &vals, &named)? {
                     return Ok(v);
                 }
+                if !named.is_empty() && matches!(n.to_ascii_lowercase().as_str(), "union" | "intersect" | "names") && matches!(self.model, Model::Excel(_)) {
+                    let r = self.model.member(self.host, &Obj::Xl(crate::excel::XlObj::Application), n, &vals, &named);
+                    return self.x(r);
+                }
                 if let Some(v) = self.global(n, &vals)? {
                     return Ok(v);
                 }
-                let derefd = vals.into_iter().map(|v| self.deref_arg(v)).collect::<X<Vec<_>>>()?;
+                let vals = self.x(super::strings::bind(n, vals, named))?;
+                let raw = matches!(n.to_ascii_lowercase().as_str(), "typename" | "isobject")
+                    && vals.iter().any(|v| matches!(v, Value::Object(Obj::Class(_) | Obj::Ado(_) | Obj::Com(_) | Obj::Xl(_))));
+                let derefd = if raw { vals } else { vals.into_iter().map(|v| self.deref_arg(v)).collect::<X<Vec<_>>>()? };
+                if derefd.iter().any(|v| matches!(v, Value::Record(_))) && !matches!(n.to_ascii_lowercase().as_str(), "typename" | "isobject" | "isarray") {
+                    return Err(self.fail(VbaError::with(13, "This built-in does not accept a user-defined type")));
+                }
                 let base = self.module().map(|m| m.option_base).unwrap_or(0);
                 let text = self.compare_text();
                 match builtins::call(n, &derefd, base, text, &mut self.rnd) {
@@ -660,19 +1070,51 @@ impl<'a> Interp<'a> {
                 }
             }
             Expr::Member(obj, m) => {
+                if let Expr::Name(namespace) = &**obj
+                    && namespace.eq_ignore_ascii_case("VBA")
+                    && self.lookup(namespace).is_none()
+                    && self.module_index(namespace).is_none()
+                    && matches!(m.to_ascii_lowercase().as_str(), "callbyname" | "getobject")
+                {
+                    let (values, named) = self.eval_args(args)?;
+                    return if m.eq_ignore_ascii_case("callbyname") { self.call_by_name(&values, &named) } else { self.get_object(&values, &named) };
+                }
                 if let Expr::Name(modname) = &**obj
                     && self.lookup(modname).is_none()
                     && let Some(mi) = self.module_index(modname)
                 {
+                    if !self.classes.contains(&mi)
+                        && let Some(module) = self.prog.modules.get(mi)
+                        && !module.procs.iter().any(|p| p.name.eq_ignore_ascii_case(m))
+                        && let Some(decl) = module.declares.iter().find(|d| d.public && d.name.eq_ignore_ascii_case(m))
+                    {
+                        return self.call_native(mi, decl, args);
+                    }
                     let (pos, _) = self.proc_args(args)?;
                     return self.module_member(mi, m, pos);
                 }
                 let o = self.eval(obj)?;
+                if let Value::Object(Obj::Ado(a)) = o {
+                    let (pos, named) = self.proc_args(args)?;
+                    return self.ado_member(&a, m, pos, named);
+                }
+                if let Value::Object(Obj::Class(c)) = o {
+                    let (pos, named) = self.proc_args(args)?;
+                    return self.class_member(&c, m, pos, named);
+                }
                 let (vals, named) = self.eval_args(args)?;
                 self.member(o, m, vals, named)
             }
             Expr::WithMember(m) => {
                 let o = self.with_object()?;
+                if let Value::Object(Obj::Ado(a)) = o {
+                    let (pos, named) = self.proc_args(args)?;
+                    return self.ado_member(&a, m, pos, named);
+                }
+                if let Value::Object(Obj::Class(c)) = o {
+                    let (pos, named) = self.proc_args(args)?;
+                    return self.class_member(&c, m, pos, named);
+                }
                 let (vals, named) = self.eval_args(args)?;
                 self.member(o, m, vals, named)
             }
@@ -691,6 +1133,7 @@ impl<'a> Interp<'a> {
     /// Arguments to built-in functions are values: a range becomes its value, but arrays stay.
     fn deref_arg(&mut self, v: Value) -> X<Value> {
         match v {
+            Value::Object(Obj::Class(_)) => self.deref(v),
             Value::Object(ref o) if Model::is_value(o) => self.deref(v),
             Value::Object(Obj::Err) => self.deref(v),
             other => Ok(other),
@@ -700,6 +1143,30 @@ impl<'a> Interp<'a> {
     /// Built-ins that need the host or the program: MsgBox, Application.Run-style calls.
     fn special(&mut self, n: &str, vals: &[Value], named: &[(String, Value)]) -> X<Option<Value>> {
         match n.to_ascii_lowercase().as_str() {
+            "callbyname" => self.call_by_name(vals, named).map(Some),
+            "getobject" => self.get_object(vals, named).map(Some),
+            "createobject" => {
+                let name = vals.first().ok_or_else(|| self.fail(VbaError::new(449)))?;
+                let name = self.x(name.to_str())?;
+                if vals.len() > 2 {
+                    return Err(self.fail(VbaError::new(450)));
+                }
+                if vals.len() > 1 && !vals.get(1).is_some_and(|v| matches!(v, Value::Missing | Value::Empty) || v.to_str().is_ok_and(|s| s.is_empty())) {
+                    return Err(self.fail(VbaError::with(429, "Remote automation is not supported")));
+                }
+                self.create_automation_object(&name).map(Some)
+            }
+            "load" | "unload" => {
+                let Some(Value::Object(Obj::Form(form))) = vals.first() else {
+                    return Err(self.fail(VbaError::new(424)));
+                };
+                if n.eq_ignore_ascii_case("load") {
+                    self.load_form(form)?;
+                } else {
+                    self.close_form_inner(&form.name, 1)?;
+                }
+                Ok(Some(Value::Empty))
+            }
             "msgbox" => {
                 let get = |i: usize, key: &str| {
                     vals.get(i)
@@ -738,14 +1205,185 @@ impl<'a> Interp<'a> {
                 let r = self.model.default_call(self.host, &x, &vals);
                 self.x(r)
             }
+            Obj::Class(c) => {
+                let name = self.class_default(&c)?;
+                self.class_member(&c, &name, vals.into_iter().map(ArgVal::Val).collect(), Vec::new())
+            }
             Obj::Collection(c) => self.collection(&c, "item", vals),
+            Obj::Dictionary(d) => {
+                let result = d.borrow_mut().member("item", &vals);
+                self.x(result)
+            }
             _ => Err(self.fail(VbaError::new(438))),
         }
     }
 
+    fn ado_member(&mut self, a: &crate::ado::AdoRef, name: &str, mut pos: Vec<ArgVal>, named: Vec<(String, ArgVal)>) -> X<Value> {
+        let mut used = std::collections::HashSet::new();
+        for (key, value) in named {
+            let names = crate::ado::arguments(&a.kind, name).ok_or_else(|| self.fail(VbaError::new(448)))?;
+            let index = names.iter().position(|n| n.eq_ignore_ascii_case(&key)).ok_or_else(|| self.fail(VbaError::new(448)))?;
+            if !used.insert(index) || index < pos.len() && !matches!(pos.get(index), Some(ArgVal::Val(Value::Missing))) {
+                return Err(self.fail(VbaError::new(450)));
+            }
+            while pos.len() <= index {
+                pos.push(ArgVal::Val(Value::Missing));
+            }
+            if let Some(slot) = pos.get_mut(index) {
+                *slot = value;
+            }
+        }
+        let vals = pos.iter().map(ArgVal::value).collect::<Vec<_>>();
+        let flushed = self.model.flush(self.host);
+        self.x(flushed)?;
+        let result = crate::ado::member(self.host, a, name, &vals);
+        let result = self.x(result)?;
+        for (i, value) in result.out {
+            if let Some(ArgVal::Ref(slot) | ArgVal::ArrayRef(slot, _)) = pos.get(i) {
+                self.store(slot, value, false)?;
+            }
+        }
+        Ok(result.value)
+    }
+
+    fn form_event(&mut self, form: &str, name: &str, args: Vec<ArgVal>) -> X<Value> {
+        if self.prog.broken.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(form)) {
+            return Err(self.fail(compile_err("UserForm module has a compile error")));
+        }
+        if let Some(mi) = self.module_index(form)
+            && let Some(pi) = self.prog.modules.get(mi).and_then(|m| m.procs.iter().position(|p| p.name.eq_ignore_ascii_case(name)))
+        {
+            self.call_proc(mi, pi, args, Vec::new())
+        } else {
+            Ok(Value::Empty)
+        }
+    }
+    fn load_form(&mut self, form: &crate::userforms::FormObject) -> X<()> {
+        // Bound controls load workbook values before Initialize, including writes
+        // queued by the caller while no worksheet event handlers are registered.
+        let flushed = self.model.flush(self.host);
+        self.x(flushed)?;
+        let load = crate::userforms::load(self.host, form);
+        if self.x(load)? {
+            self.form_event(&form.name, "UserForm_Initialize", Vec::new())?;
+        }
+        Ok(())
+    }
+    fn close_form_inner(&mut self, name: &str, mode: i16) -> X<()> {
+        let cancel = slot(Value::Int(0), Ty::Integer);
+        self.form_event(name, "UserForm_QueryClose", vec![ArgVal::Ref(cancel.clone()), ArgVal::Val(Value::Int(mode))])?;
+        if self.x(cancel.borrow().value.to_i16())? != 0 {
+            return Ok(());
+        }
+        let Value::Object(Obj::Form(form)) = crate::userforms::form(name) else {
+            return Err(self.fail(VbaError::new(424)));
+        };
+        self.form_event(name, "UserForm_Deactivate", Vec::new())?;
+        let result = crate::userforms::member(self.host, &form, "unload", &[]);
+        self.x(result)?;
+        self.form_event(name, "UserForm_Terminate", Vec::new())?;
+        self.reset_form_state(name);
+        Ok(())
+    }
+    pub fn close_form(&mut self, name: &str, mode: i16) -> Result<(), Failure> {
+        let result = self.close_form_inner(name, mode);
+        let flushed = self.model.flush(self.host);
+        result.and_then(|()| flushed.map_err(|e| self.fail(e))).map_err(|f| Failure {
+            number: f.err.number,
+            message: f.err.description,
+            module: self.prog.modules.get(f.module).map(|m| m.name.clone()).unwrap_or_default(),
+            line: f.line,
+            compile: f.fatal,
+        })
+    }
+
     fn member(&mut self, o: Value, m: &str, vals: Vec<Value>, named: Vec<(String, Value)>) -> X<Value> {
         let lower = m.to_ascii_lowercase();
+        if matches!(&o, Value::Object(Obj::Xl(crate::excel::XlObj::Workbook))) && matches!(lower.as_str(), "save" | "saveas" | "close") {
+            let vals = vals.into_iter().map(|v| self.deref_arg(v)).collect::<X<Vec<_>>>()?;
+            return self.workbook_operation(&lower, vals, named);
+        }
+        if let Value::Record(r) = &o {
+            if !named.is_empty() {
+                return Err(self.fail(VbaError::new(450)));
+            }
+            let s = r.fields.get(&lower).ok_or_else(|| self.fail(compile_err(format!("Unknown Type field ({m})"))))?;
+            let v = s.borrow().value.clone();
+            return if vals.is_empty() {
+                Ok(v)
+            } else if let Value::Array(a) = v {
+                self.index_array(&a, &vals)
+            } else {
+                Err(self.fail(VbaError::new(450)))
+            };
+        }
+        if let Value::Object(Obj::Form(form)) = &o
+            && form.control.is_none()
+        {
+            if lower == "show" {
+                let mode = if vals.is_empty() {
+                    1
+                } else if vals.len() == 1 {
+                    self.x(vals.first().ok_or_else(|| self.fail(VbaError::new(449)))?.to_i32())?
+                } else {
+                    return Err(self.fail(VbaError::new(450)));
+                };
+                if mode != 0 && mode != 1 {
+                    return Err(self.fail(VbaError::new(5)));
+                }
+                if mode == 1 && !self.modal_supported {
+                    return Err(self.fail(VbaError::with(445, "Modal UserForms require cooperative host execution (vba.start)")));
+                }
+                self.load_form(form)?;
+                let flushed = self.model.flush(self.host);
+                self.x(flushed)?;
+                let shown = crate::userforms::member(self.host, form, "show", &[Value::Int(mode as i16)]);
+                self.x(shown)?;
+                self.form_event(&form.name, "UserForm_Activate", Vec::new())?;
+                if mode == 1 {
+                    loop {
+                        let flushed = self.model.flush(self.host);
+                        self.x(flushed)?;
+                        let visible = crate::userforms::member(self.host, form, "visible", &[]);
+                        let visible = self.x(visible)?;
+                        if !self.x(visible.to_bool())? {
+                            break;
+                        }
+                        let event = self
+                            .host
+                            .call("host/userform", json!({"form":form.name.as_ref(),"op":"await"}))
+                            .map_err(|e| self.fail(VbaError::with(438, e.message)))?;
+                        if let Model::Excel(x) = &mut self.model {
+                            x.after_form();
+                        }
+                        let Some(name) = event.get("name").and_then(serde_json::Value::as_str).filter(|n| n.len() <= 256) else {
+                            return Err(self.fail(VbaError::new(5)));
+                        };
+                        if event.get("close").and_then(serde_json::Value::as_bool) == Some(true) {
+                            self.close_form_inner(&form.name, 0)?;
+                        } else {
+                            if let Some(before) = event.get("before").and_then(serde_json::Value::as_str).filter(|n| n.len() <= 256) {
+                                self.form_event(&form.name, before, Vec::new())?;
+                            }
+                            self.form_event(&form.name, name, Vec::new())?;
+                        }
+                        self.pump_document_events()?;
+                    }
+                }
+                return Ok(Value::Empty);
+            }
+            if lower == "hide" {
+                self.form_event(&form.name, "UserForm_Deactivate", Vec::new())?;
+            }
+            if lower == "unload" {
+                self.close_form_inner(&form.name, 1)?;
+                return Ok(Value::Empty);
+            }
+        }
         match o {
+            Value::Object(Obj::Class(c)) => {
+                self.class_member(&c, m, vals.into_iter().map(ArgVal::Val).collect(), named.into_iter().map(|(n, v)| (n, ArgVal::Val(v))).collect())
+            }
             Value::Object(ref app) if lower == "run" && Model::is_application(app) => {
                 let name = vals.first().cloned().ok_or_else(|| self.fail(VbaError::new(449)))?;
                 let name = self.x(name.to_str())?;
@@ -769,8 +1407,44 @@ impl<'a> Interp<'a> {
                 let args = vals.into_iter().skip(1).map(ArgVal::Val).collect();
                 self.call_proc(mi, pi, args, Vec::new())
             }
+            Value::Object(Obj::Com(c)) => {
+                // IDispatch parameters may themselves be objects; retain their references.
+                let r = self.model.member(self.host, &Obj::Com(c), m, &vals, &named);
+                self.x(r)
+            }
             Value::Object(x) if x.is_host() => {
-                let vals = vals.into_iter().map(|v| self.deref_arg(v)).collect::<X<Vec<_>>>()?;
+                // Excel methods accepting Range/Worksheet arguments need the
+                // object identity, including for positional arguments. Scalar
+                // host parameters still use the default property as before.
+                let references = (lower == "add" && matches!(&x,Obj::Xl(o) if o.type_name()=="Hyperlinks"))
+                    || matches!(&x, Obj::Xl(crate::excel::XlObj::WorksheetFunction))
+                    || matches!(
+                        (&x, lower.as_str()),
+                        (Obj::Xl(crate::excel::XlObj::ListObjects(_)), "add")
+                            | (Obj::Xl(crate::excel::XlObj::Table(_)), "resize")
+                            | (Obj::Xl(crate::excel::XlObj::PivotCaches), "create" | "add")
+                    )
+                    || matches!(&x, Obj::Xl(_))
+                        && matches!(
+                            lower.as_str(),
+                            "modifyappliestorange"
+                                | "setsourcedata"
+                                | "createpivottable"
+                                | "adddatafield"
+                                | "find"
+                                | "findnext"
+                                | "findprevious"
+                                | "sort"
+                                | "copy"
+                                | "cut"
+                                | "move"
+                                | "range"
+                                | "union"
+                                | "intersect"
+                                | "address"
+                                | "addresslocal"
+                        );
+                let vals = if references { vals } else { vals.into_iter().map(|v| self.deref_arg(v)).collect::<X<Vec<_>>>()? };
                 let r = self.model.member(self.host, &x, m, &vals, &named);
                 self.x(r)
             }
@@ -804,7 +1478,13 @@ impl<'a> Interp<'a> {
             },
             Value::Object(Obj::Debug) => match lower.as_str() {
                 "print" => {
-                    let parts = vals.iter().map(Value::to_str).collect::<R<Vec<_>>>();
+                    let parts = vals
+                        .iter()
+                        .map(|v| match v {
+                            Value::Error(code) => Ok(format!("Error {code}")),
+                            other => other.to_str(),
+                        })
+                        .collect::<R<Vec<_>>>();
                     let text = self.x(parts)?.join(" ");
                     self.log(&text)?;
                     Ok(Value::Empty)
@@ -813,6 +1493,10 @@ impl<'a> Interp<'a> {
                 _ => Err(self.fail(VbaError::new(438))),
             },
             Value::Object(Obj::Collection(c)) => self.collection(&c, &lower, vals),
+            Value::Object(Obj::Dictionary(d)) => {
+                let result = d.borrow_mut().member(m, &vals);
+                self.x(result)
+            }
             Value::Nothing => Err(self.fail(VbaError::new(91))),
             _ => Err(self.fail(VbaError::new(424))),
         }
@@ -868,20 +1552,46 @@ impl<'a> Interp<'a> {
 
     // ------------------------------------------------------------ assignment
 
-    fn store(&self, s: &Slot, v: Value, set: bool) -> X<()> {
+    fn store(&mut self, s: &Slot, v: Value, set: bool) -> X<()> {
+        self.ensure_array_unlocked(s)?;
         let (ty, array) = (s.borrow().ty, s.borrow().array);
+        if s.borrow().record_field
+            && let Value::Str(text) = &v
+        {
+            self.record_charge_bytes(text.len())?;
+        }
         if set && !matches!(v, Value::Object(_) | Value::Nothing) {
             return Err(self.fail(VbaError::new(424)));
         }
+        self.validate_record_slot(s, &v)?;
+        let v = if ty == Ty::Record || ty == Ty::Variant { self.variant_copy(&v, ty == Ty::Variant)? } else { v };
+        if ty == Ty::Record
+            && !array
+            && let (Value::Record(dst), Value::Record(src)) = (s.borrow().value.clone(), &v)
+        {
+            return self.assign_record_fields(&dst, src);
+        }
         let v = if array {
             match v {
+                Value::Str(text) if ty == Ty::Byte && s.borrow().dynamic_array => {
+                    let count = text.byte_len();
+                    self.record_charge(count)?;
+                    let data = text.bytes().into_iter().map(Value::Byte).collect();
+                    let mut a = Array::from_vec(data, 0);
+                    a.element = Some("Byte".into());
+                    Value::Array(Rc::new(RefCell::new(a)))
+                }
+                Value::Array(a) if ty == Ty::Byte && !a.borrow().is_byte_array() => return Err(self.fail(VbaError::new(13))),
                 Value::Array(a) => Value::Array(Rc::new(RefCell::new(a.borrow().clone()))),
                 _ => return Err(self.fail(VbaError::with(13, "Can't assign to array"))),
             }
         } else {
-            self.x(coerce(ty, v))?
+            if ty == Ty::Variant && matches!(v, Value::Record(_)) { v } else { self.x(coerce(ty, v))? }
         };
-        s.borrow_mut().value = v;
+        let v = self.fixed_value(s.borrow().fixed_len, v, false)?;
+        let v = self.cast_class(s.borrow().declared.as_deref(), v)?;
+        self.bind_event(s, &v)?;
+        self.write_slot(s, v)?;
         Ok(())
     }
 
@@ -893,7 +1603,12 @@ impl<'a> Interp<'a> {
         if self.module().is_some_and(|m| m.option_explicit) {
             return Err(self.fail(compile_err(format!("Variable not defined ({name})"))));
         }
-        let s = slot(Value::Empty, Ty::Variant);
+        let ty = self
+            .module()
+            .and_then(|m| name.chars().next().and_then(|c| m.default_types.get(&c.to_ascii_lowercase()).or_else(|| m.default_types.get(&'*'))))
+            .map(|t| ty_of(Some(t)))
+            .unwrap_or(Ty::Variant);
+        let s = slot(default_of(ty), ty);
         if let Some(f) = self.frame_mut() {
             f.locals.insert(name.to_ascii_lowercase(), s.clone());
         }
@@ -901,8 +1616,62 @@ impl<'a> Interp<'a> {
     }
 
     fn assign(&mut self, target: &Expr, value: &Expr, set: bool) -> X<()> {
+        if let Expr::Call(callee, args) = target
+            && let Expr::Name(name) = &**callee
+            && (name.eq_ignore_ascii_case("mid") || name.eq_ignore_ascii_case("mid$"))
+        {
+            return self.mid_assign(args, value, set);
+        }
+        if !set
+            && let Expr::Member(receiver, name) = target
+            && matches!(name.to_ascii_lowercase().as_str(), "values" | "xvalues" | "sourcedata")
+        {
+            // A chart series or pivot source keeps a live Range reference, not a snapshot of cell values.
+            // Resolve the receiver once so functions returning the object have no duplicate effects.
+            let receiver = self.eval(receiver)?;
+            let keep_ref = match (&receiver, name.to_ascii_lowercase().as_str()) {
+                (Value::Object(Obj::Xl(crate::excel::XlObj::Chart(c))), "values" | "xvalues") => c.kind == crate::excel::charts::ChartKindRef::Series,
+                (Value::Object(Obj::Xl(crate::excel::XlObj::InWorkbook(_, inner))), "values" | "xvalues") => {
+                    matches!(inner.as_ref(), crate::excel::XlObj::Chart(c) if c.kind == crate::excel::charts::ChartKindRef::Series)
+                }
+                (Value::Object(Obj::Xl(crate::excel::XlObj::PivotCache(_) | crate::excel::XlObj::Pivot(_))), "sourcedata") => true,
+                (Value::Object(Obj::Xl(crate::excel::XlObj::InWorkbook(_, inner))), "sourcedata") => {
+                    matches!(inner.as_ref(), crate::excel::XlObj::PivotCache(_) | crate::excel::XlObj::Pivot(_))
+                }
+                _ => false,
+            };
+            let v = if keep_ref { self.eval(value)? } else { self.eval_value(value)? };
+            return self.member_assign(receiver, name, Vec::new(), v, false);
+        }
         let v = if set { self.eval(value)? } else { self.eval_value(value)? };
         self.assign_value(target, v, set)
+    }
+
+    fn mid_assign(&mut self, args: &[Arg], replacement: &Expr, set: bool) -> X<()> {
+        if set || !(2..=3).contains(&args.len()) || args.iter().any(|a| a.name.is_some() || a.value.is_none()) {
+            return Err(self.fail(compile_err("Expected Mid(string variable, start[, length]) = string")));
+        }
+        let target = args.first().and_then(|a| a.value.as_ref()).ok_or_else(|| self.fail(VbaError::new(449)))?;
+        // Resolve the address exactly once. Leases protect addressed array elements during RHS calls.
+        let (slot, _leases) = self.array_reference(target)?.ok_or_else(|| self.fail(compile_err("Mid requires a stored String or Variant variable")))?;
+        if !matches!(slot.borrow().ty, Ty::String | Ty::Variant) || slot.borrow().array {
+            return Err(self.fail(compile_err("Mid requires a stored String or Variant variable")));
+        }
+        let start = args.get(1).and_then(|a| a.value.as_ref()).ok_or_else(|| self.fail(VbaError::new(449)))?;
+        let start = self.eval_value(start)?;
+        let start = self.x(start.to_i32())?;
+        let length = if let Some(e) = args.get(2).and_then(|a| a.value.as_ref()) {
+            let value = self.eval_value(e)?;
+            Some(self.x(value.to_i32())?)
+        } else {
+            None
+        };
+        let replacement = self.eval_value(replacement)?;
+        let replacement = self.x(super::strings::string(&replacement))?;
+        let original = self.read_slot(&slot)?;
+        let original = self.x(super::strings::string(&original))?;
+        let text = self.x(super::strings::mid_replace(&original, start, length, &replacement))?;
+        self.store(&slot, Value::str(text), false)
     }
 
     fn assign_value(&mut self, target: &Expr, v: Value, set: bool) -> X<()> {
@@ -910,7 +1679,11 @@ impl<'a> Interp<'a> {
             Expr::Name(n) => {
                 let s = self.var(n)?;
                 // `rng = 5` with rng a Range sets its value (the default member).
-                let current = s.borrow().value.clone();
+                let current = if set { s.borrow().value.clone() } else { self.read_slot(&s)? };
+                if !set && let Value::Object(Obj::Class(c)) = &current {
+                    let name = self.class_default(c)?;
+                    return self.class_assign(c, &name, Vec::new(), v, false);
+                }
                 if !set
                     && let Value::Object(o) = current
                     && o.is_host()
@@ -928,12 +1701,16 @@ impl<'a> Interp<'a> {
                             let current = s.borrow().value.clone();
                             return match current {
                                 Value::Array(a) => {
-                                    let ty = s.borrow().ty;
-                                    let v = self.x(coerce(ty, v))?;
-                                    let idx = vals.iter().map(Value::to_i64).collect::<R<Vec<_>>>();
-                                    let idx = self.x(idx)?;
-                                    let r = a.borrow_mut().set(&idx, v);
-                                    self.x(r)
+                                    let _ = a;
+                                    self.record_array_store(&s, &vals, v, set)
+                                }
+                                Value::Object(Obj::Class(c)) => {
+                                    let name = self.class_default(&c)?;
+                                    self.class_assign(&c, &name, vals, v, set)
+                                }
+                                Value::Object(Obj::Dictionary(d)) => {
+                                    let result = d.borrow_mut().assign("item", &vals, v, self.compare_text());
+                                    self.x(result)
                                 }
                                 Value::Object(o) if o.is_host() => {
                                     let r = self.model.assign(self.host, &o, "item", &vals, &v);
@@ -949,15 +1726,15 @@ impl<'a> Interp<'a> {
                     }
                     Expr::Member(obj, m) => {
                         let o = self.eval(obj)?;
-                        self.member_assign(o, m, vals, v)
+                        self.member_assign(o, m, vals, v, set)
                     }
                     Expr::WithMember(m) => {
                         let o = self.with_object()?;
-                        self.member_assign(o, m, vals, v)
+                        self.member_assign(o, m, vals, v, set)
                     }
                     other => {
                         let o = self.eval(other)?;
-                        self.member_assign(o, "item", vals, v)
+                        self.member_assign(o, "item", vals, v, set)
                     }
                 }
             }
@@ -970,27 +1747,78 @@ impl<'a> Interp<'a> {
                     return self.store(&s, v, set);
                 }
                 let o = self.eval(obj)?;
-                self.member_assign(o, m, Vec::new(), v)
+                self.member_assign(o, m, Vec::new(), v, set)
             }
             Expr::WithMember(m) => {
                 let o = self.with_object()?;
-                self.member_assign(o, m, Vec::new(), v)
+                self.member_assign(o, m, Vec::new(), v, set)
             }
             _ => Err(self.fail(compile_err("Invalid assignment target"))),
         }
     }
 
-    fn member_assign(&mut self, o: Value, m: &str, args: Vec<Value>, v: Value) -> X<()> {
+    fn member_assign(&mut self, o: Value, m: &str, args: Vec<Value>, v: Value, set: bool) -> X<()> {
         match o {
+            Value::Record(r) => {
+                let s = r.fields.get(&m.to_ascii_lowercase()).ok_or_else(|| self.fail(compile_err(format!("Unknown Type field ({m})"))))?.clone();
+                if args.is_empty() { self.store(&s, v, set) } else { self.record_array_store(&s, &args, v, set) }
+            }
+            Value::Object(Obj::Dictionary(d)) => {
+                let result = d.borrow_mut().assign(m, &args, v, self.compare_text());
+                self.x(result)
+            }
+            Value::Object(Obj::Class(c)) => self.class_assign(&c, m, args, v, set),
+            Value::Object(Obj::Com(c)) => {
+                let value = if set { v } else { self.deref_arg(v)? };
+                let flushed = self.model.flush(self.host);
+                self.x(flushed)?;
+                let r = crate::com::assign_typed(self.host, &c, m, &args, &value, set);
+                self.x(r)
+            }
             Value::Object(x) if x.is_host() => {
                 let args = args.into_iter().map(|a| self.deref_arg(a)).collect::<X<Vec<_>>>()?;
                 // A value assigned to a range property is the other range's value (`a.Value = b`).
                 let v = match v {
-                    Value::Object(ref o) if Model::is_value(o) => self.deref(v)?,
+                    Value::Object(ref o)
+                        if Model::is_value(o)
+                            && !(matches!(
+                                &x,
+                                Obj::Xl(
+                                    crate::excel::XlObj::Chart(_)
+                                        | crate::excel::XlObj::PivotCache(_)
+                                        | crate::excel::XlObj::Pivot(_)
+                                        | crate::excel::XlObj::InWorkbook(..)
+                                )
+                            ) && matches!(m.to_ascii_lowercase().as_str(), "values" | "xvalues" | "sourcedata")) =>
+                    {
+                        self.deref(v)?
+                    }
                     other => other,
                 };
+                let watched = match &x {
+                    Obj::Form(form) if form.control.is_some() && matches!(m.to_ascii_lowercase().as_str(), "value" | "text" | "listindex") => {
+                        Some(form.clone())
+                    }
+                    _ => None,
+                };
+                let before = if let Some(form) = &watched {
+                    let r = crate::userforms::member(self.host, form, "value", &[]);
+                    Some(self.x(r)?)
+                } else {
+                    None
+                };
                 let r = self.model.assign(self.host, &x, m, &args, &v);
-                self.x(r)
+                self.x(r)?;
+                if let Some(form) = watched {
+                    let after = crate::userforms::member(self.host, &form, "value", &[]);
+                    let after = self.x(after)?;
+                    if before.as_ref() != Some(&after)
+                        && let Some(control) = &form.control
+                    {
+                        self.form_event(&form.name, &format!("{control}_Change"), Vec::new())?;
+                    }
+                }
+                Ok(())
             }
             Value::Object(Obj::Err) => match m.to_ascii_lowercase().as_str() {
                 "number" => {
@@ -1015,6 +1843,19 @@ impl<'a> Interp<'a> {
     // ------------------------------------------------------------ procedures
 
     fn call_proc(&mut self, module: usize, proc: usize, pos: Vec<ArgVal>, named: Vec<(String, ArgVal)>) -> X<Value> {
+        let instance = self.frames.last().filter(|f| f.module == module).and_then(|f| f.instance);
+        self.call_proc_in(module, proc, pos, named, instance)
+    }
+    fn call_proc_in(&mut self, module: usize, proc: usize, pos: Vec<ArgVal>, named: Vec<(String, ArgVal)>, instance: Option<u64>) -> X<Value> {
+        if self.frames.is_empty() {
+            self.validate_contracts()?;
+        }
+        if let Some(error) = &self.initialization_error {
+            return Err(self.fail(error.clone()));
+        }
+        if self.classes.contains(&module) && instance.is_none() {
+            return Err(self.fail(VbaError::new(424)));
+        }
         let prog: &'a Program = self.prog;
         let p = prog.modules.get(module).and_then(|m| m.procs.get(proc)).ok_or_else(|| self.fail(VbaError::new(35)))?;
         if self.frames.len() >= MAX_DEPTH {
@@ -1025,13 +1866,17 @@ impl<'a> Interp<'a> {
             return Err(self.fail(VbaError::new(450)));
         }
         let mut frame = Frame {
+            array_locks: Vec::new(),
             module,
+            procedure: proc,
+            is_static: p.is_static,
+            instance,
             locals: HashMap::new(),
             consts: HashMap::new(),
             with: Vec::new(),
             on_error: OnErr::Off,
             handling: false,
-            resume_at: 0,
+            gosub_depth: 0,
             line: p.line,
         };
         // Bind the parameters.
@@ -1039,7 +1884,10 @@ impl<'a> Interp<'a> {
         let mut pending_defaults = Vec::new();
         for q in &p.params {
             let key = q.name.to_ascii_lowercase();
-            let ty = ty_of(q.ty.as_deref());
+            let ty = self.declared_ty(module, q.ty.as_deref())?;
+            if ty == Ty::Record && (q.by_val || q.optional || q.param_array) {
+                return Err(self.fail(compile_err("User-defined types require a required ByRef parameter")));
+            }
             if q.param_array {
                 let rest: Vec<Value> = pos.by_ref().map(|a| a.value()).collect();
                 frame.locals.insert(key, slot(Value::Array(Rc::new(RefCell::new(Array::from_vec(rest, 0)))), Ty::Variant));
@@ -1047,12 +1895,65 @@ impl<'a> Interp<'a> {
             }
             let given = pos.next().or_else(|| named.iter().find(|(n, _)| n.eq_ignore_ascii_case(&q.name)).map(|(_, a)| a.clone()));
             let given = given.filter(|a| !matches!(a, ArgVal::Val(Value::Missing)));
+            let given = given.map(|a| match a {
+                ArgVal::ArrayRef(s, leases) if !q.by_val => {
+                    frame.array_locks.extend(leases);
+                    ArgVal::Ref(s)
+                }
+                ArgVal::ArrayRef(s, _) => ArgVal::Val(slot_value(&s)),
+                other => other,
+            });
+            if ty == Ty::Record && q.array {
+                let s = match given {
+                    Some(ArgVal::Ref(s)) => s,
+                    None => return Err(self.fail(VbaError::with(449, format!("Argument not optional ({})", q.name)))),
+                    Some(_) => return Err(self.fail(VbaError::with(13, "A record-array parameter requires a declared ByRef array"))),
+                };
+                let expected = self.canonical_type(module, q.ty.as_deref())?;
+                let valid = {
+                    let actual = s.borrow();
+                    actual.array
+                        && actual.ty == Ty::Record
+                        && actual.declared.as_deref().zip(expected.as_deref()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                };
+                if !valid {
+                    return Err(self.fail(VbaError::with(13, "ByRef record-array type mismatch")));
+                }
+                // Alias the array slot itself: ReDim in the callee must replace caller storage.
+                frame.locals.insert(key, s);
+                continue;
+            }
             let s = match given {
-                Some(ArgVal::Ref(s)) if !q.by_val => s,
+                Some(ArgVal::Ref(s)) if !q.by_val => {
+                    // Distinct numeric types must not alias incompatible slots and silently narrow stores.
+                    let actual = s.borrow();
+                    if (matches!(ty, Ty::Single | Ty::LongLong | Ty::Byte) || matches!(actual.ty, Ty::Single | Ty::LongLong | Ty::Byte))
+                        && ty != Ty::Variant
+                        && (actual.ty != ty || actual.array != q.array)
+                    {
+                        return Err(self.fail(VbaError::with(13, "ByRef numeric argument type mismatch")));
+                    }
+                    drop(actual);
+                    self.validate_class_type(q.ty.as_deref(), &s.borrow().value)?;
+                    if q.ty.as_deref().is_some_and(|n| self.module_index(n).is_some_and(|mi| self.classes.contains(&mi)))
+                        && !s.borrow().declared.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(q.ty.as_deref().unwrap_or_default()))
+                    {
+                        return Err(self.fail(VbaError::with(13, "ByRef class/interface argument type mismatch")));
+                    }
+                    self.validate_record_type(module, q.ty.as_deref(), &s.borrow().value)?;
+                    s
+                }
                 Some(a) => {
-                    let v = a.value();
-                    let v = coerce(ty, v).map_err(|e| self.fail(VbaError::with(e.number, format!("{} (argument {})", e.description, q.name))))?;
-                    slot(v, ty)
+                    let v = self.cast_class(q.ty.as_deref(), a.value())?;
+                    self.validate_record_type(module, q.ty.as_deref(), &v)?;
+                    let v = if ty == Ty::Variant {
+                        self.variant_copy(&v, true)?
+                    } else {
+                        coerce(ty, v).map_err(|e| self.fail(VbaError::with(e.number, format!("{} (argument {})", e.description, q.name))))?
+                    };
+                    let cell = slot(v, ty);
+                    cell.borrow_mut().declared = self.canonical_type(module, q.ty.as_deref())?;
+                    cell
                 }
                 None if q.optional => {
                     if let Some(d) = &q.default {
@@ -1065,8 +1966,11 @@ impl<'a> Interp<'a> {
             frame.locals.insert(key, s);
         }
         if matches!(p.kind, ProcKind::Function | ProcKind::PropertyGet) {
-            let ty = ty_of(p.ret_ty.as_deref());
-            frame.locals.insert(p.name.to_ascii_lowercase(), slot(default_of(ty), ty));
+            let ty = self.declared_ty(module, p.ret_ty.as_deref())?;
+            let value = if ty == Ty::Record { self.new_record(module, p.ret_ty.as_deref().unwrap_or_default(), 0)? } else { default_of(ty) };
+            let cell = slot(value, ty);
+            cell.borrow_mut().declared = self.canonical_type(module, p.ret_ty.as_deref())?;
+            frame.locals.insert(p.name.to_ascii_lowercase(), cell);
         }
         self.frames.push(frame);
         let r = (|| -> X<Value> {
@@ -1083,90 +1987,6 @@ impl<'a> Interp<'a> {
         })();
         self.frames.pop();
         r
-    }
-
-    /// A procedure's body, with its error handler: a run-time error goes to the `On Error GoTo`
-    /// label; `Resume Next` continues after the statement that failed.
-    fn run_body(&mut self, body: &[Line]) -> X<()> {
-        let mut start = 0usize;
-        loop {
-            match self.block_from(body, start, true) {
-                Ok(Flow::Next | Flow::Exit(ExitKind::Sub | ExitKind::Function | ExitKind::Property)) => return Ok(()),
-                Ok(Flow::End) => return Err(Fail { err: VbaError::with(END, "End"), line: 0, module: 0, fatal: true }),
-                Ok(Flow::Exit(_)) => return Ok(()),
-                Ok(Flow::GoTo(label)) => {
-                    start = self.label_index(body, &label)?;
-                }
-                Ok(Flow::ResumeNext) => {
-                    let f = self.frames.last_mut();
-                    let at = f.as_ref().map(|f| f.resume_at).unwrap_or(0);
-                    if let Some(f) = f {
-                        f.handling = false;
-                    }
-                    self.err = (0, String::new(), String::new());
-                    start = at + 1;
-                }
-                Err(fail) => {
-                    let (handler, handling) = match self.frames.last() {
-                        Some(f) => (f.on_error.clone(), f.handling),
-                        None => (OnErr::Off, false),
-                    };
-                    match handler {
-                        OnErr::GoTo(label) if !fail.fatal && !handling => {
-                            self.err = (fail.err.number, fail.err.description.clone(), self.module().map(|m| m.name.clone()).unwrap_or_default());
-                            if let Some(f) = self.frames.last_mut() {
-                                f.handling = true;
-                            }
-                            start = self.label_index(body, &label)?;
-                        }
-                        _ => return Err(fail),
-                    }
-                }
-            }
-        }
-    }
-
-    fn label_index(&self, body: &[Line], label: &str) -> X<usize> {
-        body.iter()
-            .position(|l| matches!(&l.stmt, Stmt::Label(x) if x.eq_ignore_ascii_case(label)))
-            .ok_or_else(|| self.fail(compile_err(format!("Label not defined ({label})"))))
-    }
-
-    /// Runs `lines` from `start`. `top`: the procedure's own statements (where errors are
-    /// remembered for `Resume Next`).
-    fn block_from(&mut self, lines: &[Line], start: usize, top: bool) -> X<Flow> {
-        let mut i = start;
-        while let Some(line) = lines.get(i) {
-            if let Some(f) = self.frame_mut() {
-                f.line = line.line;
-                if top {
-                    f.resume_at = i;
-                }
-            }
-            self.tick()?;
-            match self.exec(line) {
-                Ok(Flow::Next) => i += 1,
-                Ok(Flow::GoTo(label)) => match lines.iter().position(|l| matches!(&l.stmt, Stmt::Label(x) if x.eq_ignore_ascii_case(&label))) {
-                    Some(j) => i = j + 1,
-                    None => return Ok(Flow::GoTo(label)),
-                },
-                Ok(other) => return Ok(other),
-                Err(fail) => {
-                    let resume = matches!(self.frames.last().map(|f| &f.on_error), Some(OnErr::ResumeNext));
-                    if resume && !fail.fatal {
-                        self.err = (fail.err.number, fail.err.description, self.module().map(|m| m.name.clone()).unwrap_or_default());
-                        i += 1;
-                    } else {
-                        return Err(fail);
-                    }
-                }
-            }
-        }
-        Ok(Flow::Next)
-    }
-
-    fn block(&mut self, lines: &[Line]) -> X<Flow> {
-        self.block_from(lines, 0, false)
     }
 
     fn cond(&mut self, e: &Expr) -> X<bool> {
@@ -1220,11 +2040,93 @@ impl<'a> Interp<'a> {
 
     fn exec(&mut self, line: &Line) -> X<Flow> {
         match &line.stmt {
-            Stmt::Dim(vars) => {
+            Stmt::FileOpen { path, number, mode, access, lock, length } => {
+                let path = self.eval_value(path)?;
+                let path = self.x(path.to_str())?;
+                let n = self.eval_value(number)?;
+                let n = self.x(n.to_i64())?;
+                let length = if let Some(e) = length {
+                    let v = self.eval_value(e)?;
+                    Some(self.x(v.to_i64())?)
+                } else {
+                    None
+                };
+                self.file_call(json!({"op":"open","path":path,"number":n,"mode":mode,"access":access,"lock":lock,"length":length}))?;
+                Ok(Flow::Next)
+            }
+            Stmt::FilePrint { number, items } => {
+                self.file_print(number, items)?;
+                Ok(Flow::Next)
+            }
+            Stmt::FileWrite { number, items } => {
+                self.file_write(number, items)?;
+                Ok(Flow::Next)
+            }
+            Stmt::FileInput { number, targets } => {
+                self.file_input(number, targets)?;
+                Ok(Flow::Next)
+            }
+            Stmt::FileWidth(number, width) => {
+                self.file_width(number, width)?;
+                Ok(Flow::Next)
+            }
+            Stmt::FileLineInput { number, target } => {
+                self.file_line_input(number, target)?;
+                Ok(Flow::Next)
+            }
+            Stmt::FileClose(numbers) => {
+                if numbers.is_empty() {
+                    self.file_call(json!({"op":"close","all":true}))?;
+                }
+                for e in numbers {
+                    let v = self.eval_value(e)?;
+                    let n = self.x(v.to_i64())?;
+                    self.file_call(json!({"op":"close","number":n}))?;
+                }
+                Ok(Flow::Next)
+            }
+            Stmt::FileSeek(n, p) => {
+                let n = self.eval_value(n)?;
+                let n = self.x(n.to_i64())?;
+                let p = self.eval_value(p)?;
+                let p = self.x(p.to_i64())?;
+                self.file_call(json!({"op":"seek","number":n,"position":p}))?;
+                Ok(Flow::Next)
+            }
+            Stmt::FileLock { unlock, number, range } => {
+                self.file_lock(*unlock, number, range.as_ref())?;
+                Ok(Flow::Next)
+            }
+            Stmt::FileTransfer { write, number, position, target } => {
+                self.file_transfer(*write, number, position.as_ref(), target)?;
+                Ok(Flow::Next)
+            }
+            Stmt::Dim(vars) | Stmt::Static(vars) => {
                 for d in vars {
                     let key = d.name.to_ascii_lowercase();
                     // Declarations aren't executable: a Dim inside a loop doesn't reset the variable.
                     if self.frames.last().is_some_and(|f| f.locals.contains_key(&key)) {
+                        continue;
+                    }
+                    let frame = self.frame()?;
+                    let persistent = frame.is_static || matches!(line.stmt, Stmt::Static(_));
+                    let static_key = (frame.instance, frame.module, frame.procedure, key.clone());
+                    if persistent && let Some(s) = self.statics.get(&static_key).cloned() {
+                        if let Some(f) = self.frame_mut() {
+                            f.locals.insert(key, s);
+                        }
+                        continue;
+                    }
+                    if d.with_events {
+                        return Err(self.fail(compile_err("WithEvents is only valid at class module level")));
+                    }
+                    if let Some(s) = self.special_declaration(frame.module, d)? {
+                        if persistent {
+                            self.statics.insert(static_key, s.clone());
+                        }
+                        if let Some(f) = self.frame_mut() {
+                            f.locals.insert(key, s);
+                        }
                         continue;
                     }
                     let ty = ty_of(d.ty.as_deref());
@@ -1240,18 +2142,40 @@ impl<'a> Interp<'a> {
                         None => default_of(ty),
                     };
                     let s = if d.dims.is_some() { array_slot(value, ty) } else { slot(value, ty) };
+                    s.borrow_mut().dynamic_array = d.dims.as_ref().is_some_and(Vec::is_empty);
+                    s.borrow_mut().declared = d.ty.clone();
+                    if d.new_object {
+                        s.borrow_mut().auto_new = d.ty.clone();
+                    }
+                    if persistent {
+                        self.statics.insert(static_key, s.clone());
+                    }
                     if let Some(f) = self.frame_mut() {
                         f.locals.insert(key, s);
                     }
                 }
                 Ok(Flow::Next)
             }
+            Stmt::RaiseEvent(name, args) => {
+                self.raise_event(name, args)?;
+                Ok(Flow::Next)
+            }
             Stmt::ReDim { preserve, vars } => {
                 for (name, dims) in vars {
                     let s = self.var(name)?;
+                    self.ensure_array_unlocked(&s)?;
+                    if s.borrow().array && !s.borrow().dynamic_array {
+                        return Err(self.fail(VbaError::new(10)));
+                    }
                     let b = self.bounds(dims)?;
                     let ty = s.borrow().ty;
-                    let fresh = self.new_array(b, ty)?;
+                    let fresh = if ty == Ty::Record {
+                        let name = s.borrow().declared.clone().ok_or_else(|| self.fail(VbaError::new(13)))?;
+                        self.record_array(self.frame()?.module, &name, b, 0)?
+                    } else {
+                        self.new_array(b, ty)?
+                    };
+                    let fresh = self.fixed_value(s.borrow().fixed_len, fresh, true)?;
                     if *preserve && let (Value::Array(old), Value::Array(new)) = (s.borrow().value.clone(), &fresh) {
                         let old = old.borrow();
                         let mut new = new.borrow_mut();
@@ -1277,17 +2201,28 @@ impl<'a> Interp<'a> {
                     let mut v = s.borrow_mut();
                     v.value = fresh;
                     v.array = true;
+                    v.dynamic_array = true;
                 }
                 Ok(Flow::Next)
             }
             Stmt::Const(list) => {
                 let module = self.frame()?.module;
                 for (name, e) in list {
-                    let v = self.const_value(module, e)?;
+                    let scope = self
+                        .frames
+                        .last()
+                        .and_then(|f| self.prog.modules.get(f.module).and_then(|m| m.procs.get(f.procedure)))
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    let v = self.typed_const_value(module, &scope, name, e)?;
                     if let Some(f) = self.frame_mut() {
                         f.consts.insert(name.to_ascii_lowercase(), v);
                     }
                 }
+                Ok(Flow::Next)
+            }
+            Stmt::AlignSet { right, target, value } => {
+                self.align_set(*right, target, value)?;
                 Ok(Flow::Next)
             }
             Stmt::Assign { target, value, set } => {
@@ -1328,6 +2263,7 @@ impl<'a> Interp<'a> {
                 }
             }
             Stmt::Select { expr, cases, otherwise } => {
+                let declared = self.expression_context(expr, 0, self.frames.len().saturating_sub(1))?;
                 let v = self.eval_value(expr)?;
                 let text = self.compare_text();
                 for (tests, body) in cases {
@@ -1335,17 +2271,21 @@ impl<'a> Interp<'a> {
                     for t in tests {
                         hit = match t {
                             CaseTest::Value(e) => {
+                                let xt = self.expression_context(e, 0, self.frames.len().saturating_sub(1))?;
                                 let x = self.eval_value(e)?;
-                                self.x(ops::compare(&v, &x, text))? == std::cmp::Ordering::Equal
+                                self.x(super::ops_context::binary(BinOp::Eq, &v, &x, declared, xt, text))? == Value::Bool(true)
                             }
                             CaseTest::Range(a, b) => {
+                                let at = self.expression_context(a, 0, self.frames.len().saturating_sub(1))?;
+                                let bt = self.expression_context(b, 0, self.frames.len().saturating_sub(1))?;
                                 let (a, b) = (self.eval_value(a)?, self.eval_value(b)?);
-                                self.x(ops::compare(&v, &a, text))? != std::cmp::Ordering::Less
-                                    && self.x(ops::compare(&v, &b, text))? != std::cmp::Ordering::Greater
+                                self.x(super::ops_context::binary(BinOp::Ge, &v, &a, declared, at, text))? == Value::Bool(true)
+                                    && self.x(super::ops_context::binary(BinOp::Le, &v, &b, declared, bt, text))? == Value::Bool(true)
                             }
                             CaseTest::Is(op, e) => {
+                                let xt = self.expression_context(e, 0, self.frames.len().saturating_sub(1))?;
                                 let x = self.eval_value(e)?;
-                                matches!(self.x(ops::binary(*op, &v, &x, text))?, Value::Bool(true))
+                                matches!(self.x(super::ops_context::binary(*op, &v, &x, declared, xt, text))?, Value::Bool(true))
                             }
                         };
                         if hit {
@@ -1362,18 +2302,34 @@ impl<'a> Interp<'a> {
                 }
             }
             Stmt::For { var, from, to, step, body } => {
+                let counter_type = self.expression_context(var, 0, self.frames.len().saturating_sub(1))?;
+                let step_type = step
+                    .as_ref()
+                    .map(|e| self.expression_context(e, 0, self.frames.len().saturating_sub(1)))
+                    .transpose()?
+                    .unwrap_or(super::ops_context::Declared::Numeric);
                 let start = self.eval_value(from)?;
-                let end = self.eval_value(to)?;
-                let step = match step {
+                let mut end = self.eval_value(to)?;
+                let mut step = match step {
                     Some(s) => self.eval_value(s)?,
                     None => Value::Int(1),
                 };
+                if self.reference_shape(var, 0)?.is_some_and(|(ty, array, _)| ty == Ty::Single && !array) {
+                    end = Value::Single(self.x(end.to_single())?);
+                    step = Value::Single(self.x(step.to_single())?);
+                }
                 let (endf, stepf) = (self.x(end.to_f64())?, self.x(step.to_f64())?);
                 self.assign_value(var, start, false)?;
                 loop {
                     let cur = self.eval_value(var)?;
-                    let c = self.x(cur.to_f64())?;
-                    if (stepf >= 0.0 && c > endf) || (stepf < 0.0 && c < endf) {
+                    let past = if matches!(cur, Value::Currency(_) | Value::Decimal(_) | Value::LongLong(_)) {
+                        let order = self.x(ops::compare(&cur, &end, false))?;
+                        if stepf >= 0.0 { order.is_gt() } else { order.is_lt() }
+                    } else {
+                        let c = self.x(cur.to_f64())?;
+                        (stepf >= 0.0 && c > endf) || (stepf < 0.0 && c < endf)
+                    };
+                    if past {
                         break;
                     }
                     match self.block(body)? {
@@ -1383,13 +2339,17 @@ impl<'a> Interp<'a> {
                     }
                     self.tick()?;
                     let cur = self.eval_value(var)?;
-                    let next = self.x(ops::binary(BinOp::Add, &cur, &step, false))?;
+                    let next = self.x(super::ops_context::binary(BinOp::Add, &cur, &step, counter_type, step_type, false))?;
                     self.assign_value(var, next, false)?;
                 }
                 Ok(Flow::Next)
             }
             Stmt::ForEach { var, collection, body } => {
                 let c = self.eval(collection)?;
+                let _lease = match &c {
+                    Value::Array(a) => Some(ArrayLease::new(a)),
+                    _ => None,
+                };
                 let items: Vec<Value> = match c {
                     Value::Array(a) => a.borrow().data.clone(),
                     Value::Object(o) if o.is_host() => {
@@ -1397,6 +2357,7 @@ impl<'a> Interp<'a> {
                         self.x(r)?
                     }
                     Value::Object(Obj::Collection(c)) => c.borrow().iter().map(|(_, v)| v.clone()).collect(),
+                    Value::Object(Obj::Dictionary(d)) => d.borrow().entries.iter().map(|(k, _)| k.clone()).collect(),
                     Value::Nothing => return Err(self.fail(VbaError::new(91))),
                     _ => return Err(self.fail(VbaError::new(424))),
                 };
@@ -1450,9 +2411,10 @@ impl<'a> Interp<'a> {
                 Ok(Flow::Exit(*k))
             }
             Stmt::With { object, body } => {
+                let shape = self.expression_shape(object, 0)?;
                 let o = self.eval(object)?;
                 if let Some(f) = self.frame_mut() {
-                    f.with.push(o);
+                    f.with.push((o, shape));
                 }
                 let r = self.block(body);
                 if let Some(f) = self.frame_mut() {
@@ -1468,38 +2430,47 @@ impl<'a> Interp<'a> {
                         OnError::GoTo(l) => OnErr::GoTo(l.clone()),
                         OnError::GoToZero => OnErr::Off,
                     };
-                    if matches!(on, OnError::GoToZero) {
-                        f.handling = false;
-                    }
                 }
                 Ok(Flow::Next)
             }
+            Stmt::OnBranch { selector, labels, gosub } => {
+                let value = self.eval_value(selector)?;
+                let n = self.x(value.to_i16())?;
+                if !(0..=255).contains(&n) {
+                    return Err(self.fail(VbaError::new(5)));
+                }
+                if n == 0 {
+                    return Ok(Flow::Next);
+                }
+                let Some(label) = labels.get(n as usize - 1) else { return Ok(Flow::Next) };
+                if *gosub { self.gosub(label) } else { Ok(Flow::GoTo(label.clone())) }
+            }
             Stmt::GoTo(l) => Ok(Flow::GoTo(l.clone())),
+            Stmt::GoSub(l) => self.gosub(l),
+            Stmt::Return => {
+                if self.frame()?.gosub_depth > 0 {
+                    Ok(Flow::Return)
+                } else {
+                    Err(self.fail(VbaError::new(3)))
+                }
+            }
             Stmt::Label(_) => Ok(Flow::Next),
-            Stmt::ResumeNext => {
+            Stmt::Resume | Stmt::ResumeNext => {
                 if !self.frames.last().is_some_and(|f| f.handling) {
                     return Err(self.fail(VbaError::new(20)));
                 }
-                Ok(Flow::ResumeNext)
+                Ok(if matches!(line.stmt, Stmt::Resume) { Flow::Resume } else { Flow::ResumeNext })
             }
             Stmt::ResumeLabel(l) => {
                 if !self.frames.last().is_some_and(|f| f.handling) {
                     return Err(self.fail(VbaError::new(20)));
                 }
-                self.err = (0, String::new(), String::new());
-                if let Some(f) = self.frame_mut() {
-                    f.handling = false;
-                }
-                Ok(Flow::GoTo(l.clone()))
+                Ok(Flow::ResumeLabel(l.clone()))
             }
             Stmt::Erase(names) => {
                 for n in names {
                     let s = self.var(n)?;
-                    let ty = s.borrow().ty;
-                    let v = s.borrow().value.clone();
-                    if let Value::Array(a) = v {
-                        a.borrow_mut().data.iter_mut().for_each(|x| *x = default_of(ty));
-                    }
+                    self.erase_array(&s)?;
                 }
                 Ok(Flow::Next)
             }
@@ -1512,7 +2483,8 @@ impl<'a> Interp<'a> {
                 self.log(&parts.join(" "))?;
                 Ok(Flow::Next)
             }
-            Stmt::End => Ok(Flow::End),
+            Stmt::Stop if self.debugger.is_some() => Ok(Flow::Next),
+            Stmt::Stop | Stmt::End => Ok(Flow::End),
         }
     }
 }
@@ -1531,6 +2503,61 @@ impl Program {
                 Err((line, why)) => p.broken.push((name.clone(), line, why)),
             }
         }
+        // Resolve public module names before checking use-site type characters.
+        let mut external = std::collections::BTreeMap::new();
+        for m in &p.modules {
+            for (d, public) in &m.vars {
+                if *public {
+                    let ty = d.ty.clone().unwrap_or_else(|| "Variant".into());
+                    external.insert(format!("{}.{}", m.name.to_ascii_lowercase(), d.name.to_ascii_lowercase()), ty.clone());
+                    external.entry(d.name.to_ascii_lowercase()).and_modify(|v| *v = "ambiguous".into()).or_insert(ty);
+                }
+            }
+            for proc in &m.procs {
+                if proc.public {
+                    let ty = proc.ret_ty.clone().unwrap_or_else(|| "Variant".into());
+                    external.insert(format!("{}.{}", m.name.to_ascii_lowercase(), proc.name.to_ascii_lowercase()), ty.clone());
+                    external.entry(proc.name.to_ascii_lowercase()).and_modify(|v| *v = "ambiguous".into()).or_insert(ty);
+                }
+            }
+            for (name, _, public) in &m.consts {
+                if *public {
+                    let ty = m.const_types.get(&format!(".{}", name.to_ascii_lowercase())).cloned().unwrap_or_else(|| "Variant".into());
+                    external.insert(format!("{}.{}", m.name.to_ascii_lowercase(), name.to_ascii_lowercase()), ty.clone());
+                    external.entry(name.to_ascii_lowercase()).and_modify(|v| *v = "ambiguous".into()).or_insert(ty);
+                }
+            }
+        }
+        for m in &mut p.modules {
+            if let Some((_, source)) = modules.iter().find(|(name, _)| name == &m.name)
+                && let Err((line, why)) = super::parser::audit_project_module(m, source, &external)
+            {
+                p.broken.push((m.name.clone(), line, why));
+            }
+        }
         p
     }
 }
+
+mod state;
+
+mod classes;
+
+mod documents;
+
+#[cfg(test)]
+mod date_random_tests;
+
+#[cfg(test)]
+mod trio_tests;
+
+mod align;
+
+mod record_image;
+
+#[cfg(test)]
+mod file_lock_tests;
+mod text_io;
+
+#[cfg(test)]
+mod text_io_tests;

@@ -7,6 +7,10 @@ pub enum Tok {
     Ident(String),
     /// A number and whether it was written as an integer (no `.`, exponent or `#`/`!` suffix).
     Num(f64, bool),
+    Single(f32),
+    /// Exact scaled units; also permits the magnitude of the minimum negative literal.
+    Currency(i128),
+    Wide(i128),
     Str(String),
     /// `+ - * / \ ^ & = < > <= >= <>`
     Op(&'static str),
@@ -16,6 +20,7 @@ pub enum Tok {
     Dot,
     Bang,
     Semi,
+    Hash,
     /// `:=` (named argument).
     Assign,
     /// `:` (statement separator).
@@ -25,6 +30,7 @@ pub enum Tok {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Token {
+    pub suffix: Option<char>,
     pub tok: Tok,
     /// The physical line (1-based) the token starts on.
     pub line: u32,
@@ -32,6 +38,22 @@ pub struct Token {
 
 /// Longest source accepted, in bytes.
 pub const MAX_SOURCE: usize = 16 << 20;
+
+/// A caret before another operand is exponentiation; a terminating caret is a type suffix.
+fn wide_suffix(chars: &[char], at: usize) -> bool {
+    if chars.get(at) != Some(&'^') {
+        return false;
+    }
+    let mut next = chars.get(at.saturating_add(1)..).unwrap_or_default().iter().copied().skip_while(|c| matches!(c, ' ' | '\t'));
+    match next.next() {
+        None => true,
+        Some(c) if c.is_alphabetic() => {
+            let word: String = std::iter::once(c).chain(next.take_while(|c| c.is_alphabetic())).take(12).collect();
+            matches!(word.to_ascii_lowercase().as_str(), "mod" | "and" | "or" | "xor" | "eqv" | "imp" | "to" | "step" | "then" | "like" | "is")
+        }
+        Some(c) => !c.is_ascii_digit() && !matches!(c, '(' | '.' | '_' | '['),
+    }
+}
 
 pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
     if src.len() > MAX_SOURCE {
@@ -42,7 +64,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
     let mut i = 0usize;
     let mut line = 1u32;
     let at = |i: usize| chars.get(i).copied();
-    let push = |out: &mut Vec<Token>, tok: Tok, line: u32| out.push(Token { tok, line });
+    let push = |out: &mut Vec<Token>, tok: Tok, line: u32| out.push(Token { tok, line, suffix: None });
     while let Some(c) = at(i) {
         // Statement start: `Rem` comments.
         match c {
@@ -104,20 +126,28 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
                     digits.push(d);
                     j += 1;
                 }
+                let wide = wide_suffix(&chars, j);
+                let suffix = at(j).filter(|c| matches!(c, '%' | '&'));
                 // A type suffix (`&H10&`).
-                if at(j).is_some_and(|s| matches!(s, '&' | '%' | '^')) {
+                if at(j).is_some_and(|s| matches!(s, '&' | '%') || s == '^' && wide) {
                     j += 1;
                 }
                 let v = u64::from_str_radix(&digits, radix).map_err(|_| (line, "Expected: a number".to_string()))?;
+                if wide {
+                    if usize::BITS != 64 {
+                        return Err((line, "LongLong requires a 64-bit host".into()));
+                    }
+                    push(&mut out, Tok::Wide(i128::from(v as i64)), line);
+                    i = j;
+                    continue;
+                }
                 // &HFFFF is Integer -1; &HFFFFFFFF is Long -1 (two's complement), as in VBA.
-                let v = if digits.len() <= 4 && radix == 16 {
-                    f64::from(v as u16 as i16)
-                } else if v <= 0xFFFF_FFFF {
-                    f64::from(v as u32 as i32)
-                } else {
-                    v as f64
-                };
-                push(&mut out, Tok::Num(v, true), line);
+                let long = suffix == Some('&') || suffix.is_none() && v > 0xFFFF;
+                if v > if long { 0xFFFF_FFFF } else { 0xFFFF } {
+                    return Err((line, "Integer literal overflow".into()));
+                }
+                let n = if long { f64::from(v as u32 as i32) } else { f64::from(v as u16 as i16) };
+                out.push(Token { tok: Tok::Num(n, true), line, suffix: Some(if long { '&' } else { '%' }) });
                 i = j;
             }
             c if c.is_ascii_digit() || (c == '.' && at(i + 1).is_some_and(|d| d.is_ascii_digit())) => {
@@ -150,20 +180,44 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
                         j += 1;
                     }
                 }
+                if at(j) == Some('@') {
+                    let units = super::currency::Currency::decimal_units(&text).map_err(|e| (line, e.description))?;
+                    push(&mut out, Tok::Currency(units), line);
+                    i = j + 1;
+                    continue;
+                }
+                let suffix = wide_suffix(&chars, j);
+                if suffix {
+                    if !integer || usize::BITS != 64 {
+                        return Err((line, "Expected: a 64-bit integral literal".into()));
+                    }
+                    let n = text.parse::<i128>().ok().filter(|n| *n <= 1i128 << 63).ok_or((line, "LongLong literal overflow".into()))?;
+                    push(&mut out, Tok::Wide(n), line);
+                    i = j + 1;
+                    continue;
+                }
+                if at(j) == Some('!') {
+                    let n = super::single::parse(&text).map_err(|e| (line, e.description))?;
+                    push(&mut out, Tok::Single(n), line);
+                    i = j + 1;
+                    continue;
+                }
+                let suffix = at(j).filter(|c| matches!(c, '%' | '&'));
                 match at(j) {
-                    Some('#' | '!' | '@') => {
+                    Some('#') => {
                         integer = false;
                         j += 1;
                     }
-                    Some('%' | '&' | '^') => j += 1,
+                    Some('%' | '&') => j += 1,
                     _ => {}
                 }
                 let v: f64 = text.parse().map_err(|_| (line, "Expected: a number".to_string()))?;
-                push(&mut out, Tok::Num(v, integer), line);
+                out.push(Token { tok: Tok::Num(v, integer), line, suffix });
                 i = j;
             }
             c if c.is_alphabetic() || c == '[' => {
                 let mut name = String::new();
+                let mut suffix = None;
                 if c == '[' {
                     // A bracketed name: [Some Name].
                     let mut j = i + 1;
@@ -177,8 +231,11 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
                         name.push(d);
                         i += 1;
                     }
-                    // A type character: Dim s$, n%. (`&` is always the concatenation operator here.)
-                    if at(i).is_some_and(|s| matches!(s, '$' | '%' | '!' | '#' | '@')) && !at(i + 1).is_some_and(|n| n.is_alphanumeric() || n == '_') {
+                    // Retain a declaration character as metadata. It is checked
+                    // against the resolved declaration, never treated as a cast.
+                    let terminal = !at(i + 1).is_some_and(|n| n.is_alphanumeric() || matches!(n, '_' | '"' | '['));
+                    if (at(i).is_some_and(|s| matches!(s, '$' | '%' | '!' | '#' | '@' | '&')) && terminal) || wide_suffix(&chars, i) {
+                        suffix = at(i);
                         i += 1;
                     }
                 }
@@ -189,7 +246,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
                     }
                     continue;
                 }
-                push(&mut out, Tok::Ident(name), line);
+                out.push(Token { tok: Tok::Ident(name), line, suffix });
             }
             _ => {
                 let two: String = [c, at(i + 1).unwrap_or(' ')].iter().collect();
@@ -219,7 +276,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
                             '!' => Tok::Bang,
                             ';' => Tok::Semi,
                             ':' => Tok::Colon,
-                            '#' => return Err((line, "Date literals (#…#) and file numbers aren't supported".into())),
+                            '#' => Tok::Hash,
                             other => return Err((line, format!("Invalid character `{other}`"))),
                         },
                         1,

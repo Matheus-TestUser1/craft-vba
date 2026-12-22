@@ -10,17 +10,23 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable, clippy::indexing_slicing)]
 #![forbid(unsafe_code)]
 
+extern crate self as craft_vba;
+
 /// The stack macros run with (calls nest up to 200 deep; parsing nests up to 100).
 pub const STACK: usize = 256 << 20;
 
+pub mod ado;
 pub mod base64;
+pub mod com;
 pub mod excel;
 pub mod host;
 pub mod model;
+pub mod oforms;
 pub mod ovba;
 pub mod plugin;
 pub mod powerpoint;
 pub mod record;
+pub mod userforms;
 pub mod vba;
 pub mod word;
 

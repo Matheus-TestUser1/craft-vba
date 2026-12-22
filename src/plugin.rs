@@ -150,7 +150,9 @@ pub fn handle(app: &mut App, host: &mut dyn Host, method: &str, params: &Json) -
     match method {
         "initialize" => {
             *app = App::for_host(params.get("host").and_then(|h| h.get("id")).and_then(Json::as_str).unwrap_or(""));
-            Ok(json!({"protocolVersion": 1, "capabilities": {"macros": {"language": "VBA"}}}))
+            Ok(
+                json!({"protocolVersion": 1, "capabilities": {"macros": {"language": "VBA", "documentEvents":{"version":2}, "debugger":{"version":4,"mode":"live-stack","inspection":"pure-expressions+explicit-immediate"}, "com":{"version":1,"mode":"idispatch-scalar","platform":"host-windows","brokerRequired":true}, "ado":{"version":1,"provider":"GridCraft.SQLite","genericCOM":false}, "userForms": {"version":14,"mode":"cooperative-modal+modeless","runtimeState":22,"designer":"text+ms-oforms-subset"}}}}),
+            )
         }
         "commands/run" => Err(fail("craft-vba has no commands of its own; run macros with macros/run")),
         "macros/list" => {
@@ -170,15 +172,82 @@ pub fn handle(app: &mut App, host: &mut dyn Host, method: &str, params: &Json) -
             }
             Ok(json!({"macros": macros}))
         }
+        "macros/forms" => {
+            let Some(p) = project(*app, host)? else { return Ok(json!({"forms":[],"unsupported":[]})) };
+            p.form_designers().map_err(fail)
+        }
         "macros/modules" => {
             let Some(p) = project(*app, host)? else { return Ok(json!({"modules": []})) };
-            Ok(json!({"modules": p.modules.iter().map(|m| json!({"name": m.name, "kind": m.kind.as_str(), "source": m.source})).collect::<Vec<_>>()}))
+            let prog = program(&p);
+            let mut symbols_budget = 2048usize;
+            Ok(json!({"modules": p.modules.iter().map(|m| {
+                let mut info = prog.debug_module(&m.name);
+                let symbols=prog.editor_symbols(&m.name,&mut symbols_budget);
+                if let Some(info)=info.as_object_mut() {
+                    if let Some(symbols)=symbols.as_object(){for (k,v) in symbols{info.insert(k.clone(),v.clone());}}
+                    info.insert("name".into(),json!(m.name));
+                    info.insert("kind".into(),json!(m.kind.as_str()));
+                    info.insert("source".into(),json!(m.source));
+                }
+                info
+            }).collect::<Vec<_>>()}))
         }
-        "macros/run" => {
-            let name = str_param(params, "name")?;
+        "macros/debugValidate" => {
+            let p = project(*app, host)?.ok_or_else(|| fail("This project has no macros"))?;
+            program(&p).debug_validate(params).map_err(fail)?;
+            Ok(json!({}))
+        }
+        "macros/run" | "macros/runEvent" | "macros/runDocumentEvents" => {
+            let name = if method == "macros/runDocumentEvents" { "document events" } else { str_param(params, "name")? };
             let p = project(*app, host)?.ok_or_else(|| fail(format!("Cannot run the macro '{name}'. This {doc} has no macros.")))?;
             let prog = program(&p);
             let mut it = Interp::for_app(&prog, host, *app);
+            it.register_forms(params.get("forms").unwrap_or(&Json::Null));
+            it.register_classes(&p.modules.iter().filter(|m| m.kind == ModuleKind::Class).map(|m| m.name.clone()).collect::<Vec<_>>());
+            it.configure_debugger(params.get("debug").unwrap_or(&Json::Null)).map_err(fail)?;
+            it.cooperative_events = params.get("cooperativeEvents").and_then(Json::as_bool) == Some(true);
+            it.modal_supported = params.get("modal").and_then(Json::as_bool) == Some(true);
+            let checkpoint = params.get("persistState").and_then(Json::as_bool) == Some(true);
+            if checkpoint {
+                it.import_state(params.get("runtime").unwrap_or(&Json::Null)).map_err(fail)?;
+            }
+            if *app == App::Excel {
+                it.register_documents(
+                    params.get("context").unwrap_or(&Json::Null),
+                    &p.modules.iter().filter(|m| m.kind == ModuleKind::Document).map(|m| m.name.clone()).collect::<Vec<_>>(),
+                )
+                .map_err(fail)?;
+            }
+            if method == "macros/runDocumentEvents" {
+                let cancelled = it
+                    .run_document_events(params.get("events").unwrap_or(&Json::Null))
+                    .map_err(|f| (1, f.text(), json!({"module":f.module,"line":f.line,"number":f.number})))?;
+                return Ok(if checkpoint { json!({"cancelled":cancelled,"runtime":it.export_state().map_err(fail)?}) } else { json!({"cancelled":cancelled}) });
+            }
+            if method == "macros/runEvent" {
+                if params.get("close").and_then(Json::as_bool) == Some(true) {
+                    let form = str_param(params, "form")?;
+                    it.close_form(form, 0).map_err(|f| (1, f.text(), json!({"module":f.module,"line":f.line,"number":f.number})))?;
+                    return Ok(if checkpoint { json!({"handled":true,"runtime":it.export_state().map_err(fail)?}) } else { json!({"handled":true}) });
+                }
+                let mut handled = false;
+                // One user gesture may raise Change before Click. Both handlers share
+                // the same interpreter and the host's single undo/rollback group.
+                for event in params.get("before").and_then(Json::as_str).into_iter().chain(std::iter::once(name)) {
+                    let (module, procedure) = event.split_once('.').ok_or_else(|| fail("invalid event procedure"))?;
+                    if prog.broken.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(module)) {
+                        return Err(fail("UserForm module has a compile error"));
+                    }
+                    if !prog.modules.iter().any(|m| m.name.eq_ignore_ascii_case(module) && m.procs.iter().any(|p| p.name.eq_ignore_ascii_case(procedure))) {
+                        continue;
+                    }
+                    let (m, pr) = it.find(event).map_err(fail)?;
+                    it.run(m, pr).map_err(|f| (1, f.text(), json!({"module":f.module,"line":f.line,"number":f.number,"compile":f.compile})))?;
+                    handled = true;
+                }
+                it.settle_events().map_err(|f| (1, f.text(), json!({"module":f.module,"line":f.line,"number":f.number,"compile":f.compile})))?;
+                return Ok(if checkpoint { json!({"handled":handled,"runtime":it.export_state().map_err(fail)?}) } else { json!({"handled":handled}) });
+            }
             let (m, pr) = it.find(name).map_err(fail)?;
             // From a ribbon button: Excel passes the button (`Sub Go(control As IRibbonControl)`);
             // a macro without parameters runs as it is.
@@ -190,9 +259,22 @@ pub fn handle(app: &mut App, host: &mut dyn Host, method: &str, params: &Json) -
                 args.push(it.model.ribbon_control(text("id"), text("tag")));
             }
             match it.run_with(m, pr, args) {
-                Ok(()) => Ok(json!({})),
+                Ok(()) => Ok(if checkpoint { json!({"runtime":it.export_state().map_err(fail)?}) } else { json!({}) }),
                 Err(f) => Err((1, f.text(), json!({"module": f.module, "line": f.line, "number": f.number, "compile": f.compile}))),
             }
+        }
+        "macros/importForm" => {
+            let source = str_param(params, "source")?;
+            let text = str_param(params, "frx")?;
+            if text.len() > 12 << 20 {
+                return Err(fail("FRX input exceeds 12 MiB base64"));
+            }
+            let bytes = crate::base64::decode(text).ok_or_else(|| fail("invalid FRX base64"))?;
+            let form = crate::ovba::form_import::ImportedForm::read(source, &bytes).map_err(fail)?;
+            let mut p = project(*app, host)?.unwrap_or_else(Project::new);
+            let result = form.install(&mut p).map_err(fail)?;
+            save(host, &p)?;
+            Ok(result)
         }
         "macros/saveModule" => {
             let name = str_param(params, "name")?;
@@ -206,6 +288,14 @@ pub fn handle(app: &mut App, host: &mut dyn Host, method: &str, params: &Json) -
             } else {
                 p.set_module(name, source).map_err(fail)?;
             }
+            if matches!(params.get("kind").and_then(Json::as_str), Some("class" | "document"))
+                && let Some(m) = p.modules.iter_mut().find(|m| m.name.eq_ignore_ascii_case(name))
+            {
+                if m.kind == ModuleKind::Document && params.get("kind").and_then(Json::as_str) != Some("document") {
+                    return Err(fail("cannot replace a document module with a form"));
+                }
+                m.kind = if params.get("kind").and_then(Json::as_str) == Some("document") { ModuleKind::Document } else { ModuleKind::Class };
+            }
             save(host, &p)?;
             // Saved either way, as the editor does; a compile error is reported alongside.
             let check = crate::vba::parser::parse_module(name, source);
@@ -217,7 +307,14 @@ pub fn handle(app: &mut App, host: &mut dyn Host, method: &str, params: &Json) -
         "macros/deleteModule" => {
             let name = str_param(params, "name")?;
             let mut p = project(*app, host)?.ok_or_else(|| fail(format!("This {doc} has no macros.")))?;
-            if p.module(name).is_some_and(|m| m.kind == ModuleKind::Document) {
+            let detached = params.get("detached") == Some(&json!(true))
+                && params.get("context").is_some_and(|c| {
+                    c.get("workbook").and_then(Json::as_str).is_some_and(|n| !n.eq_ignore_ascii_case(name))
+                        && c.get("sheets")
+                            .and_then(Json::as_array)
+                            .is_some_and(|s| s.iter().all(|sh| sh.get("codeName").and_then(Json::as_str).is_none_or(|n| !n.eq_ignore_ascii_case(name))))
+                });
+            if p.module(name).is_some_and(|m| m.kind == ModuleKind::Document) && !detached {
                 return Err(fail(format!("{name} belongs to the {doc} and can't be removed")));
             }
             if !p.remove_module(name) {

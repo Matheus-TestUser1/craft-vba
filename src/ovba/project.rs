@@ -55,9 +55,11 @@ pub struct Project {
     /// The `PROJECT` stream's lines other than the module lines.
     project_lines: Vec<String>,
     /// Streams outside the `VBA` storage and the project streams, kept as they were.
-    other: Vec<(String, Vec<u8>)>,
+    pub(super) other: Vec<(String, Vec<u8>)>,
     /// Storages to recreate around `other` (designers).
-    other_storages: Vec<String>,
+    pub(super) other_storages: Vec<String>,
+    /// PROJECT BaseClass records associate a class module with a preserved designer.
+    pub(super) designer_names: Vec<String>,
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
@@ -138,6 +140,9 @@ impl Project {
         let mut kinds: Vec<(String, ModuleKind)> = Vec::new();
         for line in text.split("\r\n").flat_map(|l| l.split('\n')) {
             let line = line.trim_end_matches('\r');
+            if let Some(name) = line.strip_prefix("BaseClass=") {
+                p.designer_names.push(name.into());
+            }
             let kind = if let Some(v) = line.strip_prefix("Document=") {
                 Some((v.split('/').next().unwrap_or(v), ModuleKind::Document))
             } else if let Some(v) = line.strip_prefix("Module=") {
@@ -227,6 +232,33 @@ impl Project {
         self.modules.iter().find(|m| m.name.eq_ignore_ascii_case(name))
     }
 
+    /// Enumerates native designers without running their VBA. Unsupported forms are
+    /// reported individually, so an unrelated standard macro remains available.
+    pub fn form_designers(&self) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let mut forms = Vec::new();
+        let mut unsupported = Vec::new();
+        let mut count = 0;
+        for m in self.modules.iter().filter(|m| m.kind == ModuleKind::Class) {
+            let fpath = format!("/{}/f", m.name);
+            let f = self.other.iter().find(|(path, _)| path.eq_ignore_ascii_case(&fpath)).map(|(_, bytes)| bytes.as_slice());
+            if f.is_none() && !self.designer_names.iter().any(|n| n.eq_ignore_ascii_case(&m.name)) {
+                continue;
+            }
+            count += 1;
+            if count > 32 {
+                return Err("more than 32 binary UserForms are unsupported".into());
+            }
+            let result =
+                f.ok_or_else(|| "missing form f stream".to_string()).and_then(|_| crate::oforms::parse_storage(&m.name, &self.other, &format!("/{}", m.name)));
+            match result {
+                Ok(form) => forms.push(form),
+                Err(reason) => unsupported.push(json!({"name":m.name,"reason":reason})),
+            }
+        }
+        Ok(json!({"forms":forms,"unsupported":unsupported}))
+    }
+
     /// Adds a standard module or replaces a module's source. A source without its `Attribute
     /// VB_Name` line gets one.
     pub fn set_module(&mut self, name: &str, source: &str) -> Result<(), String> {
@@ -297,6 +329,7 @@ impl Project {
         for m in &self.modules {
             lines.push(match m.kind {
                 ModuleKind::Standard => format!("Module={}", m.name),
+                ModuleKind::Class if self.designer_names.iter().any(|n| n.eq_ignore_ascii_case(&m.name)) => format!("BaseClass={}", m.name),
                 ModuleKind::Class => format!("Class={}", m.name),
                 ModuleKind::Document => format!("Document={}/&H00000000", m.name),
             });

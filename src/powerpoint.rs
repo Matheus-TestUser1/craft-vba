@@ -648,8 +648,8 @@ impl PowerPoint {
             (PpObj::Application, "version") => Ok(Value::str("16.0")),
             (PpObj::Application, "displayalerts") => Ok(Value::Long(2)),
             (_, "application") => obj(PpObj::Application),
-            (PpObj::RibbonControl { id, .. }, "id") => Ok(Value::Str(id.clone())),
-            (PpObj::RibbonControl { tag, .. }, "tag") => Ok(Value::Str(tag.clone())),
+            (PpObj::RibbonControl { id, .. }, "id") => Ok(Value::Str(id.clone().into())),
+            (PpObj::RibbonControl { tag, .. }, "tag") => Ok(Value::Str(tag.clone().into())),
             (PpObj::RibbonControl { .. }, "context") => obj(PpObj::Window),
 
             (PpObj::Presentations, "count") => Ok(Value::Long(1)),

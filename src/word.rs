@@ -662,7 +662,7 @@ impl Word {
 
     fn style_of(key: &Value) -> R<Rc<str>> {
         match key {
-            Value::Str(s) => Ok(s.clone()),
+            Value::Str(s) => Ok(s.clone().into()),
             v => {
                 let n = v.to_i32()?;
                 BUILT_IN_STYLES
@@ -859,8 +859,8 @@ impl Word {
             (WdObj::Application, "screenupdating") => Ok(Value::Bool(true)),
             (WdObj::Application, "displayalerts") => Ok(Value::Long(-1)),
             (_, "application") => obj(WdObj::Application),
-            (WdObj::RibbonControl { id, .. }, "id") => Ok(Value::Str(id.clone())),
-            (WdObj::RibbonControl { tag, .. }, "tag") => Ok(Value::Str(tag.clone())),
+            (WdObj::RibbonControl { id, .. }, "id") => Ok(Value::Str(id.clone().into())),
+            (WdObj::RibbonControl { tag, .. }, "tag") => Ok(Value::Str(tag.clone().into())),
             (WdObj::RibbonControl { .. }, "context") => obj(WdObj::Document),
 
             (WdObj::Documents, "count") => Ok(Value::Long(1)),
@@ -913,7 +913,7 @@ impl Word {
             (WdObj::Properties | WdObj::Styles | WdObj::Paragraphs(_), "parent") => obj(WdObj::Document),
 
             (WdObj::Styles, "item") => obj(WdObj::Style(Self::style_of(need(args, named, 0, "index")?)?)),
-            (WdObj::Style(s), "name" | "namelocal") => Ok(Value::Str(s.clone())),
+            (WdObj::Style(s), "name" | "namelocal") => Ok(Value::Str(s.clone().into())),
 
             // Paragraphs.
             (WdObj::Paragraphs(scope), "count") => Ok(Value::Long(i32::try_from(self.paragraph_ids(host, scope)?.len()).unwrap_or(i32::MAX))),
@@ -1118,7 +1118,7 @@ impl Word {
         match o {
             WdObj::Range(_) | WdObj::Selection => self.member(host, o, "text", &[], &[]),
             WdObj::Property(_) => self.member(host, o, "value", &[], &[]),
-            WdObj::Style(s) => Ok(Value::Str(s.clone())),
+            WdObj::Style(s) => Ok(Value::Str(s.clone().into())),
             WdObj::Document => self.doc_name(host),
             WdObj::Application => Ok(Value::str("WordCraft")),
             _ => Err(VbaError::new(438)),

@@ -102,6 +102,9 @@ impl Model {
 
     /// The app's constants (`ppLayoutText`, `msoTrue`); the language's own come first.
     pub fn constant(&self, name: &str) -> Option<Value> {
+        if let Some(value) = crate::ado::constant(name) {
+            return Some(value);
+        }
         match self {
             Model::Excel(_) => None,
             Model::PowerPoint(_) => crate::powerpoint::constant(name),
@@ -119,10 +122,10 @@ impl Model {
                 match n.as_str() {
                     "application" => o(XlObj::Application),
                     "worksheetfunction" => o(XlObj::WorksheetFunction),
-                    "thisworkbook" | "activeworkbook" => o(XlObj::Workbook),
-                    "activesheet" | "activecell" | "selection" | "worksheets" | "sheets" | "range" | "cells" | "rows" | "columns" => {
-                        x.member(host, &XlObj::Application, name, args, &[]).map(Some)
-                    }
+                    "thisworkbook" => o(XlObj::Workbook),
+                    "activeworkbook" | "workbooks" => x.member(host, &XlObj::Application, name, args, &[]).map(Some),
+                    "activesheet" | "activecell" | "selection" | "chartobjects" | "worksheets" | "sheets" | "range" | "cells" | "rows" | "columns"
+                    | "union" | "intersect" | "names" => x.member(host, &XlObj::Application, name, args, &[]).map(Some),
                     _ => Ok(None),
                 }
             }
@@ -132,6 +135,26 @@ impl Model {
     }
 
     pub fn member(&mut self, host: &mut dyn Host, o: &Obj, name: &str, args: Args, named: &[(String, Value)]) -> R<Value> {
+        if let Obj::Com(o) = o {
+            if !named.is_empty() {
+                return Err(VbaError::new(448));
+            }
+            self.flush(host)?;
+            return crate::com::member(host, o, name, args);
+        }
+
+        if let Obj::Ado(o) = o {
+            self.flush(host)?;
+            return crate::ado::member(host, o, name, args).map(|r| r.value);
+        }
+        if let Obj::Form(o) = o {
+            self.flush(host)?;
+            let result = crate::userforms::member(host, o, name, args);
+            if let Model::Excel(x) = self {
+                x.after_form();
+            }
+            return result;
+        }
         match (self, o) {
             (Model::Excel(x), Obj::Xl(o)) => x.member(host, o, name, args, named),
             (Model::PowerPoint(p), Obj::Pp(o)) => p.member(host, o, name, args, named),
@@ -141,6 +164,23 @@ impl Model {
     }
 
     pub fn assign(&mut self, host: &mut dyn Host, o: &Obj, name: &str, args: Args, value: &Value) -> R<()> {
+        if let Obj::Com(o) = o {
+            self.flush(host)?;
+            return crate::com::assign(host, o, name, args, value);
+        }
+
+        if let Obj::Ado(o) = o {
+            self.flush(host)?;
+            return crate::ado::assign(host, o, name, args, value);
+        }
+        if let Obj::Form(o) = o {
+            self.flush(host)?;
+            let result = crate::userforms::assign(host, o, name, args, value);
+            if let Model::Excel(x) = self {
+                x.after_form();
+            }
+            return result;
+        }
         match (self, o) {
             (Model::Excel(x), Obj::Xl(o)) => x.assign(host, o, name, args, value),
             (Model::PowerPoint(p), Obj::Pp(o)) if args.is_empty() => p.assign(host, o, name, value),
@@ -152,6 +192,23 @@ impl Model {
 
     /// `object = value` through the object's default property (`rng = 5`).
     pub fn assign_default(&mut self, host: &mut dyn Host, o: &Obj, value: &Value) -> R<()> {
+        if let Obj::Com(o) = o {
+            self.flush(host)?;
+            return crate::com::assign(host, o, "Value", &[], value);
+        }
+
+        if let Obj::Ado(o) = o {
+            self.flush(host)?;
+            return crate::ado::assign(host, o, "value", &[], value);
+        }
+        if let Obj::Form(o) = o {
+            self.flush(host)?;
+            let result = crate::userforms::assign(host, o, "value", &[], value);
+            if let Model::Excel(x) = self {
+                x.after_form();
+            }
+            return result;
+        }
         match (self, o) {
             (Model::Excel(x), Obj::Xl(o)) => x.assign(host, o, "value", &[], value),
             (Model::PowerPoint(p), Obj::Pp(o)) => p.assign_default(host, o, value),
@@ -169,6 +226,19 @@ impl Model {
     }
 
     pub fn default_call(&mut self, host: &mut dyn Host, o: &Obj, args: Args) -> R<Value> {
+        if let Obj::Com(o) = o {
+            self.flush(host)?;
+            return crate::com::member(host, o, "", args);
+        }
+
+        if let Obj::Ado(o) = o {
+            self.flush(host)?;
+            return crate::ado::member(host, o, "item", args).map(|r| r.value);
+        }
+        if let Obj::Form(o) = o {
+            self.flush(host)?;
+            return crate::userforms::member(host, o, "item", args);
+        }
         match (self, o) {
             (Model::Excel(x), Obj::Xl(o)) => x.default_call(host, o, args),
             (Model::PowerPoint(p), Obj::Pp(o)) => p.default_call(host, o, args),
@@ -178,6 +248,23 @@ impl Model {
     }
 
     pub fn default_value(&mut self, host: &mut dyn Host, o: &Obj) -> R<Value> {
+        if let Obj::Com(o) = o {
+            self.flush(host)?;
+            return crate::com::member(host, o, "", &[]);
+        }
+
+        if let Obj::Ado(o) = o {
+            self.flush(host)?;
+            return crate::ado::member(host, o, "value", &[]).map(|r| r.value);
+        }
+        if let Obj::Form(o) = o {
+            self.flush(host)?;
+            let result = crate::userforms::member(host, o, "value", &[]);
+            if let Model::Excel(x) = self {
+                x.after_form();
+            }
+            return result;
+        }
         match (self, o) {
             (Model::Excel(x), Obj::Xl(o)) => x.default_value(host, o),
             (Model::PowerPoint(p), Obj::Pp(o)) => p.default_value(host, o),
@@ -188,6 +275,19 @@ impl Model {
 
     /// What `For Each` walks.
     pub fn items(&mut self, host: &mut dyn Host, o: &Obj) -> R<Vec<Value>> {
+        if let Obj::Form(o) = o {
+            self.flush(host)?;
+            return crate::userforms::items(host, o);
+        }
+        if let Obj::Com(o) = o {
+            let _ = o;
+            return Err(VbaError::with(3251, "COM enumeration requires IEnumVARIANT support"));
+        }
+
+        if let Obj::Ado(o) = o {
+            self.flush(host)?;
+            return crate::ado::items(host, o);
+        }
         match (self, o) {
             (Model::Excel(x), Obj::Xl(o)) => x.items(host, o),
             (Model::PowerPoint(p), Obj::Pp(o)) => p.items(host, o),
@@ -198,7 +298,19 @@ impl Model {
 
     /// An object passed where a value is wanted becomes its value (a range, a text range).
     pub fn is_value(o: &Obj) -> bool {
-        matches!(o, Obj::Xl(XlObj::Range(_)) | Obj::Pp(PpObj::TextRange(_)) | Obj::Wd(WdObj::Range(_) | WdObj::Selection))
+        if matches!(o, Obj::Com(_)) {
+            return true;
+        }
+        if let Obj::Ado(o) = o {
+            return matches!(o.kind.as_str(), "field" | "parameter");
+        }
+        matches!(
+            o,
+            Obj::Form(crate::userforms::FormObject { control: Some(_), collection: None, .. })
+                | Obj::Xl(XlObj::Range(_))
+                | Obj::Pp(PpObj::TextRange(_))
+                | Obj::Wd(WdObj::Range(_) | WdObj::Selection)
+        )
     }
 
     /// The `Application` object (`Application.Run`).

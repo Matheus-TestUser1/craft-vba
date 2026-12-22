@@ -51,6 +51,111 @@ fn fails(src: &str) -> Failure {
 }
 
 #[test]
+fn suffix_v29_declarations_static_uses_constants_deftype_and_literals() {
+    let b = run(r#"
+Option Explicit
+DefLng A-D
+DefStr T-Z
+Private Const Rate As Single=0.1
+Private Const Tick@=0.0001
+Function Alpha(ByVal b)
+ Alpha=b+1
+End Function
+Sub Main()
+ Dim n%, large&, wide^, s!, d#, money@, text$, apple
+ n=12
+ large=2147483647&
+ wide=9223372036854775807^
+ s=16777217#
+ d=0.5
+ money=Tick
+ text=Left$("hello",2)
+ apple=2.5
+ Const Local As Long=12
+ Range("A1").Value=TypeName(n%)
+ Range("A2").Value=TypeName(large&)
+ Range("A3").Value=TypeName(wide^)
+ Range("A4").Value=TypeName(s!)
+ Range("A5").Value=CDbl(s!)
+ Range("A6").Value=TypeName(d#)
+ Range("A7").Value=TypeName(money@)
+ Range("A8").Value=text$
+ Range("A9").Value=TypeName(apple)
+ Range("B1").Value=TypeName(Rate)
+ Range("B2").Value=TypeName(Local)
+ Range("B3").Value=TypeName(Alpha(2))
+ Range("B4").Value=TypeName(1&)
+ Range("B5").Value=TypeName(1%)
+ Range("B6").Value=-32768%
+ Range("B7").Value=-2147483648&
+ Range("B8").Value=&HFFFF&
+ Range("B9").Value=TypeName(&HFFFFFFFF)
+End Sub
+"#);
+    for (a, v) in [
+        ("A1", json!("Integer")),
+        ("A2", json!("Long")),
+        ("A3", json!("LongLong")),
+        ("A4", json!("Single")),
+        ("A5", json!(16777216.0)),
+        ("A6", json!("Double")),
+        ("A7", json!("Currency")),
+        ("A8", json!("he")),
+        ("A9", json!("Long")),
+        ("B1", json!("Single")),
+        ("B2", json!("Long")),
+        ("B3", json!("Long")),
+        ("B4", json!("Long")),
+        ("B5", json!("Integer")),
+        ("B6", json!(-32768)),
+        ("B7", json!(-2147483648)),
+        ("B8", json!(65535)),
+        ("B9", json!("Long")),
+    ] {
+        assert_eq!(b.get("Sheet1", a), v, "{a}");
+    }
+}
+
+#[test]
+fn suffix_v29_mismatches_are_compile_errors_even_in_unexecuted_code() {
+    for source in [
+        "Sub Main()\nDim v As Variant\nIf False Then v!=1\nEnd Sub",
+        "Sub Main()\nDim v As Double\nIf False Then Debug.Print v!\nEnd Sub",
+        "Sub Main()\nDim v! As Double\nEnd Sub",
+        "Sub Main()\nDim v As Long\nDebug.Print v%\nEnd Sub",
+        "DefLng Z-A\nSub Main()\nEnd Sub",
+        "DefLng A-D\nDefInt C-F\nSub Main()\nEnd Sub",
+        "Dim n As Long\nDefLng A-Z\nSub Main()\nEnd Sub",
+        "DefLng A-Z\nType Record\nValue\nEnd Type\nSub Main()\nEnd Sub",
+        "Sub Main()\ns$=\"typed\"\nDebug.Print s\nEnd Sub",
+    ] {
+        let p = Program::new(&[("M".into(), source.into())]);
+        assert!(!p.broken.is_empty(), "{source}");
+    }
+    let b = run("DefStr T-Z\nDefLng A-D\nSub Main()\nt=123\na=2.5\nRange(\"A1\").Value=TypeName(t)\nRange(\"A2\").Value=TypeName(a)\nEnd Sub");
+    assert_eq!(b.get("Sheet1", "A1"), json!("String"));
+    assert_eq!(b.get("Sheet1", "A2"), json!("Long"));
+}
+
+#[test]
+fn suffix_v29_resolves_public_declarations_across_modules() {
+    let p = Program::new(&[
+        ("Values".into(), "Public total As Single\nPublic Const Rate As Long=4\n".into()),
+        ("Use".into(), "Option Explicit\nSub Main()\ntotal!=Rate&\nEnd Sub".into()),
+    ]);
+    assert!(p.broken.is_empty(), "{:?}", p.broken);
+    let p = Program::new(&[("Values".into(), "Public total As Variant\n".into()), ("Use".into(), "Option Explicit\nSub Main()\ntotal!=1\nEnd Sub".into())]);
+    assert!(!p.broken.is_empty());
+}
+
+#[test]
+fn suffix_v29_inferred_constants_and_explicit_name_references() {
+    let b = run("Const n=12\nSub Main()\nDim s$\ns=\"text\"\nRange(\"A1\").Value=n%\nRange(\"A2\").Value=s\nEnd Sub");
+    assert_eq!(b.get("Sheet1", "A1"), json!(12));
+    assert_eq!(b.get("Sheet1", "A2"), json!("text"));
+}
+
+#[test]
 fn values_formulas_and_formats_reach_the_sheet() {
     let b = run(r#"
 Sub Main()

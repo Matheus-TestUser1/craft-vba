@@ -1,6 +1,8 @@
 //! Parses a module's tokens into a [`ModuleAst`] ([MS-VBAL] §5). Errors are VBA's compile errors:
 //! (line, message).
 
+mod control;
+mod typechars;
 use super::ast::*;
 use super::lexer::{Tok, Token, lex};
 
@@ -10,6 +12,10 @@ pub type PResult<T> = Result<T, (u32, String)>;
 const MAX_DEPTH: u32 = 100;
 
 struct Parser {
+    defaults: std::collections::BTreeMap<char, String>,
+    declarations: std::collections::BTreeMap<(String, String), String>,
+    const_types: std::collections::BTreeMap<String, String>,
+    scope: String,
     toks: Vec<Token>,
     pos: usize,
     depth: u32,
@@ -32,9 +38,95 @@ const END_FUNCTION: Terminator = &["end", "function"];
 const END_PROPERTY: Terminator = &["end", "property"];
 
 pub fn parse_module(name: &str, src: &str) -> PResult<ModuleAst> {
-    let toks = lex(src)?;
-    let mut p = Parser { toks, pos: 0, depth: 0 };
-    p.module(name)
+    if src.len() > super::lexer::MAX_SOURCE {
+        return Err((1, "Source exceeds size limit".into()));
+    }
+    let (source, default_member) = attributes(src)?;
+    let toks = lex(&source)?;
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        depth: 0,
+        defaults: Default::default(),
+        declarations: Default::default(),
+        const_types: Default::default(),
+        scope: String::new(),
+    };
+    let mut module = p.module(name)?;
+    typechars::audit(&mut module, &p.toks, &p.declarations, false)?;
+    module.default_member = default_member;
+    module.exposed = src
+        .lines()
+        .any(|l| l.trim().split_once('=').is_some_and(|(a, b)| a.trim().eq_ignore_ascii_case("Attribute VB_Exposed") && b.trim().eq_ignore_ascii_case("True")));
+    Ok(module)
+}
+
+/// One bounded debugger expression, without statement injection.
+pub fn parse_debug_expression(src: &str) -> PResult<Expr> {
+    if src.is_empty() || src.len() > 1024 || src.contains(['\r', '\n', '\0']) {
+        return Err((1, "Debugger expressions require one line of at most 1024 bytes".into()));
+    }
+    let mut p = Parser {
+        toks: lex(src)?,
+        pos: 0,
+        depth: 0,
+        defaults: Default::default(),
+        declarations: Default::default(),
+        const_types: Default::default(),
+        scope: String::new(),
+    };
+    let expr = p.expr()?;
+    while p.eat(&Tok::Newline) {}
+    if p.peek().is_some() {
+        return p.err("Unexpected text after debugger expression");
+    }
+    Ok(expr)
+}
+/// Immediate supports one assignment, call or Debug.Print, without editing control flow.
+pub fn parse_immediate(src: &str) -> PResult<Stmt> {
+    if src.is_empty() || src.len() > 1024 || src.contains(['\r', '\n', '\0']) {
+        return Err((1, "Immediate requires one line of at most 1024 bytes".into()));
+    }
+    let mut p = Parser {
+        toks: lex(src)?,
+        pos: 0,
+        depth: 0,
+        defaults: Default::default(),
+        declarations: Default::default(),
+        const_types: Default::default(),
+        scope: String::new(),
+    };
+    let stmt = p.statement()?.ok_or((1, "Expected an Immediate statement".into()))?;
+    while p.eat(&Tok::Newline) {}
+    if p.peek().is_some() || !matches!(stmt, Stmt::Assign { .. } | Stmt::AlignSet { .. } | Stmt::Call(..) | Stmt::Print(..)) {
+        return p.err("Immediate accepts one assignment, call or Debug.Print");
+    }
+    Ok(stmt)
+}
+
+// Exported VBA stores procedure attributes inside the body. They are metadata, never code.
+fn attributes(src: &str) -> PResult<(String, Option<String>)> {
+    let mut source = String::with_capacity(src.len());
+    let mut default: Option<String> = None;
+    for (line_no, line) in src.lines().enumerate() {
+        let attr = line.trim().split_once(char::is_whitespace).filter(|(word, _)| word.eq_ignore_ascii_case("Attribute")).map(|(_, rest)| rest);
+        if let Some(attr) = attr {
+            if let Some((lhs, rhs)) = attr.split_once('=')
+                && let Some((name, tag)) = lhs.trim().split_once('.')
+                && tag.eq_ignore_ascii_case("VB_UserMemId")
+                && rhs.split_whitespace().next() == Some("0")
+            {
+                if default.as_ref().is_some_and(|old| !old.eq_ignore_ascii_case(name)) {
+                    return Err((line_no as u32 + 1, "Ambiguous default member".into()));
+                }
+                default = Some(name.to_string());
+            }
+        } else {
+            source.push_str(line);
+        }
+        source.push('\n');
+    }
+    Ok((source, default))
 }
 
 impl Parser {
@@ -126,9 +218,18 @@ impl Parser {
             if self.peek().is_none() {
                 break;
             }
-            if self.eat_kw("attribute") || self.is_kw("implements") || self.is_kw("event") || self.is_kw("declare") || self.is_kw_at(1, "declare") {
-                // Attribute lines, interfaces, events and Windows API declarations are skipped.
+            if self.eat_kw("attribute") {
+                // Attributes are extracted separately; executable declarations are parsed below.
                 self.skip_line();
+                continue;
+            }
+            if self.eat_kw("implements") {
+                let name = self.ident()?;
+                if m.implements.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    return self.err("Duplicate Implements interface");
+                }
+                m.implements.push(name);
+                self.end_stmt()?;
                 continue;
             }
             if self.eat_kw("option") {
@@ -148,6 +249,12 @@ impl Parser {
                 self.end_stmt()?;
                 continue;
             }
+            if self.def_type()? {
+                if !m.vars.is_empty() || !m.procs.is_empty() || !m.records.is_empty() || !m.consts.is_empty() {
+                    return self.err("Deftype statements must precede declarations");
+                }
+                continue;
+            }
             let mut public = true;
             let mut scoped = false;
             if self.eat_kw("public") || self.eat_kw("global") {
@@ -158,9 +265,63 @@ impl Parser {
             } else if self.eat_kw("friend") {
                 scoped = true;
             }
-            let _ = self.eat_kw("static");
+            if self.eat_kw("event") {
+                let name = self.ident()?;
+                let params = self.parameters()?;
+                if !public || params.iter().any(|p| p.optional || p.param_array) || m.events.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name)) {
+                    return self.err("Invalid Event declaration");
+                }
+                m.events.push((name, params));
+                self.end_stmt()?;
+                continue;
+            }
+            if self.eat_kw("declare") {
+                let ptr_safe = self.eat_kw("ptrsafe");
+                let function = self.eat_kw("function");
+                if !function {
+                    self.expect_kw("sub")?;
+                }
+                let suffix = self.toks.get(self.pos).and_then(|t| t.suffix);
+                let name = self.ident()?;
+                self.expect_kw("lib")?;
+                let library = match self.bump() {
+                    Some(Tok::Str(s)) => s,
+                    _ => return self.err("Declare requires a literal library name"),
+                };
+                let alias = if self.eat_kw("alias") {
+                    match self.bump() {
+                        Some(Tok::Str(s)) => s,
+                        _ => return self.err("Declare Alias requires a literal entry point"),
+                    }
+                } else {
+                    name.clone()
+                };
+                let scope = std::mem::replace(&mut self.scope, format!("\0declare.{name}"));
+                let params = self.parameters()?;
+                self.scope = scope;
+                let explicit = self.type_name()?;
+                let ret_ty = if function {
+                    self.decl_type(&name, suffix, explicit, true)?
+                } else {
+                    if suffix.is_some() {
+                        return self.err("A Sub cannot have a type declaration character");
+                    }
+                    explicit
+                };
+                if (!function && ret_ty.is_some())
+                    || params.iter().any(|p| p.optional || p.param_array)
+                    || m.declares.iter().any(|d| d.name.eq_ignore_ascii_case(&name))
+                {
+                    return self.err("Invalid Declare signature");
+                }
+                m.declares.push(NativeDecl { name, library, alias, public, ptr_safe, function, params, ret_ty });
+                self.end_stmt()?;
+                continue;
+            }
+            let is_static = self.eat_kw("static");
             if self.is_kw("sub") || self.is_kw("function") || self.is_kw("property") {
-                let proc = self.procedure(public)?;
+                let mut proc = self.procedure(public)?;
+                proc.is_static = is_static;
                 m.procs.push(proc);
                 continue;
             }
@@ -169,12 +330,48 @@ impl Parser {
                 continue;
             }
             if self.eat_kw("type") {
-                // User-defined types aren't supported yet: their blocks are skipped.
-                while self.peek().is_some() && !self.at_terminator(&["end", "type"]) {
-                    self.skip_line();
-                    self.skip_seps();
+                let name = self.ident()?;
+                if name.len() > 128 {
+                    return self.err("Type name exceeds 128 bytes");
                 }
-                self.pos += 2;
+                if m.records.iter().any(|r| r.name.eq_ignore_ascii_case(&name)) {
+                    return self.err("Duplicate Type name");
+                }
+                let old_scope = std::mem::replace(&mut self.scope, format!("\0record.{name}"));
+                self.end_stmt()?;
+                let mut fields = Vec::new();
+                loop {
+                    self.skip_seps();
+                    if self.at_terminator(&["end", "type"]) {
+                        self.pos += 2;
+                        break;
+                    }
+                    if self.peek().is_none() {
+                        return self.err("Expected: End Type");
+                    }
+                    if self.is_kw("withevents") {
+                        return self.err("WithEvents is not a Type field");
+                    }
+                    let declarations = self.var_list()?;
+                    for d in declarations {
+                        if d.name.len() > 128 || d.ty.as_ref().is_some_and(|n| n.len() > 256) {
+                            return self.err("Type field identifier exceeds its limit");
+                        }
+                        if d.ty.is_none() || d.new_object || d.with_events || fields.iter().any(|f: &VarDecl| f.name.eq_ignore_ascii_case(&d.name)) {
+                            return self.err("Invalid or duplicate Type field");
+                        }
+                        fields.push(d);
+                    }
+                    if fields.len() > 256 {
+                        return self.err("Type has too many fields");
+                    }
+                    self.end_stmt()?;
+                }
+                if fields.is_empty() {
+                    return self.err("Type must have fields");
+                }
+                m.records.push(RecordDecl { name, public, fields });
+                self.scope = old_scope;
                 continue;
             }
             if self.eat_kw("const") {
@@ -195,11 +392,18 @@ impl Parser {
             }
             return self.err("Invalid outside procedure");
         }
+        m.default_types = self.defaults.clone();
+        m.const_types = self.const_types.clone();
+        m.type_declarations = self.declarations.clone();
         Ok(m)
     }
 
     fn enumeration(&mut self, m: &mut ModuleAst, public: bool) -> PResult<()> {
-        let _enum_name = self.ident()?;
+        let enum_name = self.ident()?;
+        if m.enums.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&enum_name)) {
+            return self.err("Duplicate Enum name");
+        }
+        let enum_start = m.consts.len();
         let mut prev: Option<String> = None;
         loop {
             self.skip_seps();
@@ -208,9 +412,13 @@ impl Parser {
             }
             if self.at_terminator(&["end", "enum"]) {
                 self.pos += 2;
+                m.enums.push((enum_name, public, m.consts.get(enum_start..).unwrap_or_default().iter().map(|(n, _, _)| n.clone()).collect()));
                 return Ok(());
             }
             let name = self.ident()?;
+            if m.consts.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(&name)) {
+                return self.err("Duplicate enumeration member name is not supported");
+            }
             let value = if self.eat(&Tok::Op("=")) {
                 self.expr()?
             } else {
@@ -233,10 +441,14 @@ impl Parser {
         let mut t = self.ident()?;
         // `As Excel.Range`, `As String * 10`.
         while self.eat(&Tok::Dot) {
-            t = self.ident()?;
+            t.push('.');
+            t.push_str(&self.ident()?);
         }
-        if self.eat(&Tok::Op("*")) {
-            let _ = self.bump();
+        if t.eq_ignore_ascii_case("Decimal") {
+            return self.err("Decimal is a Variant subtype; use As Variant and CDec");
+        }
+        if t.eq_ignore_ascii_case("LongLong") && usize::BITS != 64 {
+            return self.err("LongLong requires a 64-bit VBA host");
         }
         Ok(Some(t))
     }
@@ -269,12 +481,25 @@ impl Parser {
     fn var_list(&mut self) -> PResult<Vec<VarDecl>> {
         let mut out = Vec::new();
         loop {
-            let _ = self.eat_kw("withevents");
+            let with_events = self.eat_kw("withevents");
+            let suffix = self.toks.get(self.pos).and_then(|t| t.suffix);
             let name = self.ident()?;
             let dims = if self.eat(&Tok::LParen) { Some(self.bounds()?) } else { None };
             let new_object = self.is_kw("as") && self.is_kw_at(1, "new");
-            let ty = self.type_name()?;
-            out.push(VarDecl { name, dims, ty, new_object });
+            let explicit = self.type_name()?;
+            let ty = self.decl_type(&name, suffix, explicit, true)?;
+            let fixed_len = if self.eat(&Tok::Op("*")) {
+                if !ty.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("String")) {
+                    return self.err("Only String supports a fixed length");
+                }
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            if with_events && (dims.is_some() || new_object || ty.is_none()) {
+                return self.err("WithEvents requires a non-array class variable without As New");
+            }
+            out.push(VarDecl { name, dims, ty, new_object, with_events, fixed_len });
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -285,10 +510,21 @@ impl Parser {
     fn const_list(&mut self) -> PResult<Vec<(String, Expr)>> {
         let mut out = Vec::new();
         loop {
+            let suffix = self.toks.get(self.pos).and_then(|t| t.suffix);
             let name = self.ident()?;
-            let _ = self.type_name()?;
+            let explicit = self.type_name()?;
+            let ty = self.decl_type(&name, suffix, explicit, false)?;
+            if let Some(ty) = &ty {
+                self.const_types.insert(format!("{}.{}", self.scope, name.to_ascii_lowercase()), ty.clone());
+            }
             self.expect(&Tok::Op("="), "=")?;
-            out.push((name, self.expr()?));
+            let expr = self.expr()?;
+            if ty.is_none()
+                && let Some(inferred) = typechars::infer(&expr, &self.declarations, &self.scope)
+            {
+                self.declarations.insert((self.scope.clone(), name.to_ascii_lowercase()), inferred);
+            }
+            out.push((name, expr));
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -314,7 +550,28 @@ impl Parser {
             };
             (k, END_PROPERTY)
         };
+        let suffix = self.toks.get(self.pos).and_then(|t| t.suffix);
         let name = self.ident()?;
+        let old_scope = std::mem::replace(&mut self.scope, name.to_ascii_lowercase());
+        let params = self.parameters()?;
+        let explicit = self.type_name()?;
+        let ret_ty = if kind == ProcKind::Sub {
+            if suffix.is_some() {
+                return self.err("A Sub cannot have a type declaration character");
+            }
+            explicit
+        } else {
+            self.decl_type(&name, suffix, explicit, true)?
+        };
+        self.end_stmt()?;
+        let (body, _) = self.block(&[end])?;
+        control::validate_branches(&body)?;
+        self.pos += end.len();
+        self.scope = old_scope;
+        Ok(Proc { is_static: false, name, kind, params, body, public, ret_ty, line })
+    }
+
+    fn parameters(&mut self) -> PResult<Vec<Param>> {
         let mut params = Vec::new();
         if self.eat(&Tok::LParen) && !self.eat(&Tok::RParen) {
             loop {
@@ -326,24 +583,23 @@ impl Parser {
                     false
                 };
                 let param_array = self.eat_kw("paramarray");
+                let suffix = self.toks.get(self.pos).and_then(|t| t.suffix);
                 let pname = self.ident()?;
-                if self.eat(&Tok::LParen) {
+                let array = self.eat(&Tok::LParen);
+                if array {
                     self.expect(&Tok::RParen, ")")?;
                 }
-                let ty = self.type_name()?;
+                let explicit = self.type_name()?;
+                let ty = self.decl_type(&pname, suffix, explicit, true)?;
                 let default = if self.eat(&Tok::Op("=")) { Some(self.expr()?) } else { None };
-                params.push(Param { name: pname, by_val, optional: optional || param_array, default, param_array, ty });
+                params.push(Param { name: pname, by_val, array, optional: optional || param_array, default, param_array, ty });
                 if self.eat(&Tok::RParen) {
                     break;
                 }
                 self.expect(&Tok::Comma, ", or )")?;
             }
         }
-        let ret_ty = self.type_name()?;
-        self.end_stmt()?;
-        let (body, _) = self.block(&[end])?;
-        self.pos += end.len();
-        Ok(Proc { name, kind, params, body, public, ret_ty, line })
+        Ok(params)
     }
 
     // ------------------------------------------------------------ statements
@@ -412,6 +668,39 @@ impl Parser {
         }
     }
 
+    /// The `Print #` and `Write #` output list ([MS-VBAL] 5.4.5.8.1): expressions, Spc/Tab
+    /// clauses and `,`/`;` char positions, up to the end of the statement.
+    fn output_list(&mut self) -> PResult<Vec<PrintItem>> {
+        let mut items = Vec::new();
+        while !self.at_stmt_end() {
+            items.push(if self.eat(&Tok::Semi) {
+                PrintItem::Semicolon
+            } else if self.eat(&Tok::Comma) {
+                PrintItem::Comma
+            } else if self.eat_kw("spc") {
+                self.expect(&Tok::LParen, "(")?;
+                let n = self.expr()?;
+                self.expect(&Tok::RParen, ")")?;
+                PrintItem::Space(n)
+            } else if self.eat_kw("tab") {
+                let n = if self.eat(&Tok::LParen) {
+                    let n = self.expr()?;
+                    self.expect(&Tok::RParen, ")")?;
+                    Some(n)
+                } else {
+                    None
+                };
+                PrintItem::Tab(n)
+            } else {
+                PrintItem::Expression(self.expr()?)
+            });
+            if items.len() > 4096 {
+                return self.err("Output list exceeds 4096 items");
+            }
+        }
+        Ok(items)
+    }
+
     fn statement(&mut self) -> PResult<Option<Stmt>> {
         let Some(Tok::Ident(word)) = self.peek().cloned() else {
             if self.peek() == Some(&Tok::Dot) {
@@ -421,9 +710,163 @@ impl Parser {
         };
         let w = word.to_ascii_lowercase();
         Ok(Some(match w.as_str() {
+            "open" => {
+                self.pos += 1;
+                let path = self.expr()?;
+                self.expect_kw("for")?;
+                let mode = self.ident()?.to_ascii_lowercase();
+                if !matches!(mode.as_str(), "binary" | "random" | "input" | "output" | "append") {
+                    return self.err("Expected Binary, Random, Input, Output or Append");
+                }
+                let access = if self.eat_kw("access") {
+                    let a = self.ident()?.to_ascii_lowercase();
+                    if a == "read" && self.eat_kw("write") {
+                        "readwrite".into()
+                    } else if matches!(a.as_str(), "read" | "write") {
+                        a
+                    } else {
+                        return self.err("Expected Read or Write");
+                    }
+                } else {
+                    match mode.as_str() {
+                        "input" => "read",
+                        "output" | "append" => "write",
+                        _ => "readwrite",
+                    }
+                    .into()
+                };
+                // [lock] between [Access] and As: Shared, Lock Read [Write] or Lock Write.
+                let lock = if self.eat_kw("shared") {
+                    "shared".to_string()
+                } else if self.eat_kw("lock") {
+                    if self.eat_kw("read") {
+                        if self.eat_kw("write") { "lockreadwrite" } else { "lockread" }.to_string()
+                    } else if self.eat_kw("write") {
+                        "lockwrite".to_string()
+                    } else {
+                        return self.err("Expected Read or Write");
+                    }
+                } else {
+                    "shared".to_string()
+                };
+                self.expect_kw("as")?;
+                self.eat(&Tok::Hash);
+                let number = self.expr()?;
+                let length = if self.eat_kw("len") {
+                    self.expect(&Tok::Op("="), "=")?;
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
+                Stmt::FileOpen { path, number, mode, access, lock, length }
+            }
+            "lock" | "unlock" => {
+                self.pos += 1;
+                self.eat(&Tok::Hash);
+                let number = self.expr()?;
+                let range = if self.eat(&Tok::Comma) {
+                    if self.eat_kw("to") {
+                        Some((Expr::Num(1.0, true), Some(self.expr()?)))
+                    } else {
+                        let start = self.expr()?;
+                        let end = if self.eat_kw("to") { Some(self.expr()?) } else { None };
+                        Some((start, end))
+                    }
+                } else {
+                    None
+                };
+                Stmt::FileLock { unlock: w == "unlock", number, range }
+            }
+            "print" => {
+                self.pos += 1;
+                self.expect(&Tok::Hash, "#")?;
+                let number = self.expr()?;
+                self.expect(&Tok::Comma, ",")?;
+                Stmt::FilePrint { number, items: self.output_list()? }
+            }
+            "write" if self.peek_at(1) == Some(&Tok::Hash) => {
+                self.pos += 1;
+                self.expect(&Tok::Hash, "#")?;
+                let number = self.expr()?;
+                self.expect(&Tok::Comma, ",")?;
+                Stmt::FileWrite { number, items: self.output_list()? }
+            }
+            "input" if self.peek_at(1) == Some(&Tok::Hash) => {
+                self.pos += 1;
+                self.expect(&Tok::Hash, "#")?;
+                let number = self.expr()?;
+                self.expect(&Tok::Comma, ",")?;
+                let mut targets = vec![self.postfix()?];
+                while self.eat(&Tok::Comma) {
+                    targets.push(self.postfix()?);
+                    if targets.len() > 4096 {
+                        return self.err("Input variable list exceeds 4096 items");
+                    }
+                }
+                Stmt::FileInput { number, targets }
+            }
+            "width" if self.peek_at(1) == Some(&Tok::Hash) => {
+                self.pos += 1;
+                self.expect(&Tok::Hash, "#")?;
+                let number = self.expr()?;
+                self.expect(&Tok::Comma, ",")?;
+                Stmt::FileWidth(number, self.expr()?)
+            }
+            "line" if self.is_kw_at(1, "input") => {
+                self.pos += 2;
+                self.eat(&Tok::Hash);
+                let number = self.expr()?;
+                self.expect(&Tok::Comma, ",")?;
+                Stmt::FileLineInput { number, target: self.postfix()? }
+            }
+            "close" => {
+                self.pos += 1;
+                let mut n = Vec::new();
+                while !self.at_stmt_end() {
+                    self.eat(&Tok::Hash);
+                    n.push(self.expr()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                Stmt::FileClose(n)
+            }
+            "seek" => {
+                self.pos += 1;
+                self.eat(&Tok::Hash);
+                let n = self.expr()?;
+                self.expect(&Tok::Comma, ",")?;
+                Stmt::FileSeek(n, self.expr()?)
+            }
+            "get" | "put" => {
+                self.pos += 1;
+                self.eat(&Tok::Hash);
+                let number = self.expr()?;
+                self.expect(&Tok::Comma, ",")?;
+                let position = if self.peek() == Some(&Tok::Comma) { None } else { Some(self.expr()?) };
+                self.expect(&Tok::Comma, ",")?;
+                let target = self.expr()?;
+                Stmt::FileTransfer { write: w == "put", number, position, target }
+            }
             "dim" | "static" => {
                 self.pos += 1;
-                Stmt::Dim(self.var_list()?)
+                if w == "static" { Stmt::Static(self.var_list()?) } else { Stmt::Dim(self.var_list()?) }
+            }
+            "raiseevent" => {
+                self.pos += 1;
+                let name = self.ident()?;
+                let args = if self.eat(&Tok::LParen) {
+                    if self.peek() == Some(&Tok::RParen) {
+                        return self.err("RaiseEvent without arguments must omit parentheses");
+                    }
+                    self.paren_args()?
+                } else {
+                    Vec::new()
+                };
+                if args.iter().any(|a| a.name.is_some() || a.value.is_none()) {
+                    return self.err("Event arguments cannot be named or omitted");
+                }
+                Stmt::RaiseEvent(name, args)
             }
             "redim" => {
                 self.pos += 1;
@@ -456,6 +899,12 @@ impl Parser {
                 let target = self.postfix()?;
                 self.expect(&Tok::Op("="), "=")?;
                 Stmt::Assign { target, value: self.expr()?, set: false }
+            }
+            "lset" | "rset" => {
+                self.pos += 1;
+                let target = self.postfix()?;
+                self.expect(&Tok::Op("="), "=")?;
+                Stmt::AlignSet { right: w == "rset", target, value: self.expr()? }
             }
             "call" => {
                 self.pos += 1;
@@ -529,13 +978,50 @@ impl Parser {
                     }
                 }
             }
-            "goto" => {
+            "on" => {
+                self.pos += 1;
+                let selector = self.expr()?;
+                let gosub = self.eat_kw("gosub");
+                if !gosub {
+                    self.expect_kw("goto")?;
+                }
+                let mut labels = Vec::new();
+                loop {
+                    labels.push(match self.bump() {
+                        Some(Tok::Ident(label)) if !is_reserved(&label) => label,
+                        Some(Tok::Num(n, true)) if (0.0..=65535.0).contains(&n) && n.fract() == 0.0 => format!("{n}"),
+                        _ => return self.err("Expected a line label or line number"),
+                    });
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                Stmt::OnBranch { selector, labels, gosub }
+            }
+            "goto" | "gosub" => {
+                let gosub = w == "gosub";
                 self.pos += 1;
                 match self.bump() {
-                    Some(Tok::Ident(l)) => Stmt::GoTo(l),
-                    Some(Tok::Num(n, _)) => Stmt::GoTo(format!("{n}")),
+                    Some(Tok::Ident(l)) => {
+                        if gosub {
+                            Stmt::GoSub(l)
+                        } else {
+                            Stmt::GoTo(l)
+                        }
+                    }
+                    Some(Tok::Num(n, _)) => {
+                        if gosub {
+                            Stmt::GoSub(format!("{n}"))
+                        } else {
+                            Stmt::GoTo(format!("{n}"))
+                        }
+                    }
                     _ => return self.err("Expected: label"),
                 }
+            }
+            "return" => {
+                self.pos += 1;
+                Stmt::Return
             }
             "resume" => {
                 self.pos += 1;
@@ -551,7 +1037,12 @@ impl Parser {
                             self.pos += 1;
                             Stmt::ResumeLabel(format!("{n}"))
                         }
-                        _ => return self.err("Resume without a label isn't supported yet (use Resume Next or Resume label)"),
+                        Some(Tok::Num(0.0, _)) => {
+                            self.pos += 1;
+                            Stmt::Resume
+                        }
+                        _ if self.at_stmt_end() => Stmt::Resume,
+                        _ => return self.err("Expected Resume, Resume 0, Resume Next or Resume label"),
                     }
                 }
             }
@@ -580,7 +1071,7 @@ impl Parser {
             }
             "stop" => {
                 self.pos += 1;
-                Stmt::End
+                Stmt::Stop
             }
             "option" | "attribute" => {
                 self.skip_line();
@@ -853,6 +1344,28 @@ impl Parser {
 
     fn neg(&mut self) -> PResult<Expr> {
         if self.eat(&Tok::Op("-")) {
+            if let Some(Token { tok: Tok::Num(n, _), suffix: Some(c), .. }) = self.toks.get(self.pos)
+                && ((*c == '%' && *n == 32768.0) || (*c == '&' && *n == 2147483648.0))
+                && !matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Op("^") | Tok::LParen | Tok::Dot))
+            {
+                let (n, c) = (-*n, *c);
+                self.bump();
+                return self.integer_literal(n, true, Some(c));
+            }
+            // MIN has a positive magnitude one past MAX. Only a directly negated
+            // literal is folded; exponentiation must retain its usual precedence.
+            if matches!(self.peek(), Some(Tok::Wide(n)) if *n == 1i128 << 63)
+                && !matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Op("^") | Tok::Dot | Tok::LParen))
+            {
+                self.bump();
+                return Ok(Expr::Wide(i64::MIN));
+            }
+            if matches!(self.peek(), Some(Tok::Currency(n)) if *n == 1i128 << 63)
+                && !matches!(self.toks.get(self.pos + 1).map(|t| &t.tok), Some(Tok::Op("^") | Tok::Dot | Tok::LParen))
+            {
+                self.pos += 1;
+                return Ok(Expr::Currency(super::currency::Currency::from_units(i64::MIN)));
+            }
             self.enter()?;
             let e = self.neg()?;
             self.depth -= 1;
@@ -901,7 +1414,19 @@ impl Parser {
 
     fn primary(&mut self) -> PResult<Expr> {
         match self.bump() {
-            Some(Tok::Num(n, int)) => Ok(Expr::Num(n, int)),
+            Some(Tok::Num(n, int)) => {
+                let suffix = self.toks.get(self.pos.saturating_sub(1)).and_then(|t| t.suffix);
+                self.integer_literal(n, int, suffix)
+            }
+            Some(Tok::Single(n)) => Ok(Expr::Single(n)),
+            Some(Tok::Wide(n)) => match i64::try_from(n) {
+                Ok(n) => Ok(Expr::Wide(n)),
+                Err(_) => self.err("LongLong literal overflow"),
+            },
+            Some(Tok::Currency(n)) => match i64::try_from(n) {
+                Ok(n) => Ok(Expr::Currency(super::currency::Currency::from_units(n))),
+                Err(_) => self.err("Currency literal overflow"),
+            },
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
             Some(Tok::LParen) => {
                 let e = self.expr()?;
@@ -915,6 +1440,13 @@ impl Parser {
                 "nothing" => Expr::Nothing,
                 "empty" => Expr::Empty,
                 "null" => Expr::Null,
+                "typeof" => {
+                    self.enter()?;
+                    let object = self.postfix()?;
+                    self.depth -= 1;
+                    self.expect_kw("is")?;
+                    Expr::TypeOf(Box::new(object), self.ident()?)
+                }
                 "new" => {
                     let mut t = self.ident()?;
                     while self.eat(&Tok::Dot) {
@@ -984,6 +1516,10 @@ fn is_reserved(w: &str) -> bool {
             | "goto"
             | "exit"
             | "set"
+            | "lset"
+            | "rset"
+            | "on"
+            | "gosub"
             | "let"
             | "call"
     )
@@ -993,6 +1529,9 @@ fn tok_text(t: &Tok) -> String {
     match t {
         Tok::Ident(s) => s.clone(),
         Tok::Num(n, _) => format!("{n}"),
+        Tok::Single(n) => format!("{n}!"),
+        Tok::Wide(n) => format!("{n}^"),
+        Tok::Currency(n) => format!("Currency({n} scaled units)"),
         Tok::Str(s) => format!("\"{s}\""),
         Tok::Op(o) => (*o).to_string(),
         Tok::LParen => "(".into(),
@@ -1003,6 +1542,7 @@ fn tok_text(t: &Tok) -> String {
         Tok::Semi => ";".into(),
         Tok::Assign => ":=".into(),
         Tok::Colon => ":".into(),
+        Tok::Hash => "#".into(),
         Tok::Newline => "end of line".into(),
     }
 }
@@ -1055,6 +1595,32 @@ mod tests {
         // -x ^ 2 is -(x ^ 2).
         let Stmt::Assign { value, .. } = &cases[2].1[0].stmt else { panic!() };
         assert!(matches!(value, Expr::Unary(UnOp::Neg, inner) if matches!(**inner, Expr::Binary(BinOp::Pow, ..))));
+    }
+
+    #[test]
+    fn file_text_statements_parse() {
+        let m = module(
+            "Sub A()\r\n  Open p For Input Access Read Lock Read Write As #1\r\n  Open q For Output Shared As #f\r\n  \
+             Print #1, \"x\"; Tab(5); Spc(2), 42\r\n  Write #1, \"a\", 1;\r\n  Write #2,\r\n  \
+             Input #1, a, b(2), rec.Name\r\n  Width #1, 80\r\n  width = 5\r\nEnd Sub",
+        );
+        let body = &m.procs[0].body;
+        let Stmt::FileOpen { mode, access, lock, length, .. } = &body[0].stmt else { panic!() };
+        assert_eq!((mode.as_str(), access.as_str(), lock.as_str(), length.is_none()), ("input", "read", "lockreadwrite", true));
+        let Stmt::FileOpen { lock, .. } = &body[1].stmt else { panic!() };
+        assert_eq!(lock, "shared");
+        let Stmt::FilePrint { items, .. } = &body[2].stmt else { panic!() };
+        assert_eq!(items.len(), 7);
+        let Stmt::FileWrite { items, .. } = &body[3].stmt else { panic!() };
+        assert_eq!(items.len(), 4);
+        assert!(matches!(items.last(), Some(PrintItem::Semicolon)));
+        assert!(matches!(&body[4].stmt, Stmt::FileWrite { items, .. } if items.is_empty()));
+        let Stmt::FileInput { targets, .. } = &body[5].stmt else { panic!() };
+        assert_eq!(targets.len(), 3);
+        let Stmt::FileWidth(n, w) = &body[6].stmt else { panic!() };
+        assert!(matches!(w, Expr::Num(80.0, _)) && matches!(n, Expr::Num(1.0, _)));
+        assert!(matches!(&body[7].stmt, Stmt::Assign { .. }));
+        assert!(parse_module("M", "Sub A()\r\n Input #1\r\nEnd Sub").is_err());
     }
 
     #[test]
@@ -1117,4 +1683,14 @@ mod hostile {
             let _ = super::parse_module("M", &src);
         }
     }
+}
+
+pub(crate) fn audit_project_module(m: &mut ModuleAst, source: &str, external: &std::collections::BTreeMap<String, String>) -> PResult<()> {
+    let (source, _) = attributes(source)?;
+    let tokens = lex(&source)?;
+    let mut decls = m.type_declarations.clone();
+    for (name, ty) in external {
+        decls.entry((String::new(), name.clone())).or_insert_with(|| ty.clone());
+    }
+    typechars::audit(m, &tokens, &decls, true)
 }

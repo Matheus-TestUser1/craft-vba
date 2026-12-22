@@ -2,10 +2,31 @@
 
 pub mod ast;
 pub mod builtins;
+pub mod currency;
+mod dates;
+pub mod decimal;
+pub mod dictionary;
+mod format;
 pub mod interp;
 pub mod lexer;
 pub mod ops;
+mod ops_context;
 pub mod parser;
+mod random;
+mod regional;
+pub mod single;
+mod strings;
 pub mod value;
 
 pub use interp::{Failure, Interp, Program};
+
+mod editor;
+
+#[cfg(test)]
+mod date_random_tests;
+
+#[cfg(test)]
+mod text_io_tests;
+
+mod strconv;
+pub mod text;
