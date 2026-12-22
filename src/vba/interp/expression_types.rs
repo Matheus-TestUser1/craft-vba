@@ -282,10 +282,11 @@ fn builtin_type(n: &str) -> Option<&'static str> {
         "cdbl" => "Double",
         "ccur" => "Currency",
         "cstr" | "typename" | "left" | "left$" | "right" | "right$" | "mid" | "mid$" | "trim" | "trim$" | "ltrim" | "rtrim" | "ucase" | "lcase" | "chr"
-        | "chrw" | "space" | "string" | "hex" | "oct" | "str" | "format" | "format$" => "String",
+        | "chrw" | "space" | "string" | "hex" | "oct" | "str" | "format" | "format$" | "monthname" | "weekdayname" | "error" | "error$" => "String",
         "cbool" | "isnumeric" | "isempty" | "isnull" | "isarray" | "isobject" | "iserror" | "ismissing" | "isdate" => "Boolean",
         "len" | "lenb" | "instr" | "instrrev" | "lbound" | "ubound" | "rgb" | "freefile" | "lof" | "seek" => "Long",
         "vartype" | "strcomp" => "Integer",
+        "weekday" | "filter" | "partition" => "Variant",
         "cdate" | "cvdate" | "date" | "now" | "time" | "dateserial" | "timeserial" => "Date",
         "range" | "cells" | "rows" | "columns" | "activecell" | "selection" => "Range",
         "application" => "Application",

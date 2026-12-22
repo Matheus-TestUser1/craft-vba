@@ -959,6 +959,10 @@ impl Parser {
                 self.pos += 2;
                 Stmt::With { object, body }
             }
+            "error" => {
+                self.pos += 1;
+                Stmt::Call(Expr::Member(Box::new(Expr::Name("Err".into())), "Raise".into()), vec![Arg { name: None, value: Some(self.expr()?) }])
+            }
             "on" if self.is_kw_at(1, "error") => {
                 self.pos += 2;
                 if self.eat_kw("resume") {

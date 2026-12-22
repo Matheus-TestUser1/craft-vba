@@ -426,6 +426,9 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
     if let Some(result) = super::dates::call(name, args) {
         return Some(result);
     }
+    if let Some(result) = super::standard::call(name, args) {
+        return Some(result);
+    }
     if let Some(result) = super::random::call(name, args, rnd) {
         return Some(result);
     }
@@ -702,7 +705,6 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
                     _ => date.second() as i16,
                 })
             }
-            "weekday" => Value::Int(((n(args, 0)?.floor() as i64 - 1).rem_euclid(7) + 1) as i16),
             "dateserial" => Value::Date(date_serial(need(args, 0)?.to_i64()?, need(args, 1)?.to_i64()?, need(args, 2)?.to_i64()?)),
             "timeserial" => Value::Date((n(args, 0)? * 3600.0 + n(args, 1)? * 60.0 + n(args, 2)?) / 86_400.0),
             "ubound" | "lbound" => {
@@ -742,6 +744,7 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
                 Value::Object(_) | Value::Nothing => 9,
                 Value::Bool(_) => 11,
                 Value::Array(a) if a.borrow().is_byte_array() => 8192 + 17,
+                Value::Array(a) if a.borrow().element.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("String")) => 8192 + 8,
                 Value::Array(_) => 8204,
                 Value::Record(_) => return Err(VbaError::with(13, "VarType cannot accept this user-defined value")),
             }),

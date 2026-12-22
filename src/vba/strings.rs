@@ -65,6 +65,12 @@ fn parameters(name: &str) -> Option<&'static [&'static str]> {
         "dateadd" => Some(&["interval", "number", "date"]),
         "datediff" => Some(&["interval", "date1", "date2", "firstdayofweek", "firstweekofyear"]),
         "datepart" => Some(&["interval", "date", "firstdayofweek", "firstweekofyear"]),
+        "weekday" => Some(&["date", "firstdayofweek"]),
+        "monthname" => Some(&["month", "abbreviate"]),
+        "weekdayname" => Some(&["weekday", "abbreviate", "firstdayofweek"]),
+        "filter" => Some(&["sourcearray", "match", "include", "compare"]),
+        "partition" => Some(&["number", "start", "stop", "interval"]),
+        "error" | "error$" => Some(&["errornumber"]),
         "rnd" | "randomize" => Some(&["number"]),
         "cverr" | "iserror" | "isnumeric" => Some(&["expression"]),
         "instrrev" => Some(&["stringcheck", "stringmatch", "start", "compare"]),
@@ -76,6 +82,9 @@ fn parameters(name: &str) -> Option<&'static [&'static str]> {
 
 /// Bind these intrinsic signatures before dereferencing values; never discard named arguments.
 pub(super) fn bind(name: &str, mut pos: Vec<Value>, named: Vec<(String, Value)>) -> R<Vec<Value>> {
+    if name.eq_ignore_ascii_case("switch") && !named.is_empty() {
+        return Err(VbaError::new(448));
+    }
     let Some(params) = parameters(name) else { return Ok(pos) };
     if pos.len() > params.len() {
         return Err(VbaError::new(450));
@@ -287,6 +296,43 @@ fn split(args: &[Value], option_text: bool) -> R<Value> {
     Ok(Value::Array(Rc::new(RefCell::new(Array::from_vec(items, 0)))))
 }
 
+fn filter(args: &[Value], option_text: bool) -> R<Value> {
+    let Value::Array(source) = required(args, 0)? else { return Err(VbaError::new(13)) };
+    let source = source.try_borrow().map_err(|_| VbaError::new(7))?;
+    if source.bounds.len() != 1 {
+        return Err(VbaError::new(13));
+    }
+    if source.data.len() > MAX_PARTS {
+        return Err(VbaError::new(7));
+    }
+    let needle = string(required(args, 1)?)?;
+    let include = argument(args, 2).map(Value::to_bool).transpose()?.unwrap_or(true);
+    let text = compare(args, 3, option_text, true)?;
+    let mut work = MAX_WORK;
+    let mut bytes = 0usize;
+    let mut result = Vec::new();
+    for value in &source.data {
+        work = work.checked_sub(1).ok_or_else(|| VbaError::new(7))?;
+        let item = string(value)?;
+        let mut found = needle.is_empty();
+        for (at, _) in item.char_indices() {
+            if found {
+                break;
+            }
+            work = work.checked_sub(1).ok_or_else(|| VbaError::new(7))?;
+            let tail = item.get(at..).ok_or_else(|| VbaError::new(5))?;
+            found = match_end(tail, &needle, text, &mut work)?.is_some();
+        }
+        if found == include {
+            bytes = bytes.checked_add(item.len()).filter(|n| *n <= MAX_BYTES).ok_or_else(|| VbaError::new(7))?;
+            result.push(Value::str(item));
+        }
+    }
+    let mut result = Array::from_vec(result, 0);
+    result.element = Some("String".into());
+    Ok(Value::Array(Rc::new(RefCell::new(result))))
+}
+
 pub(super) fn call(name: &str, args: &[Value], option_text: bool) -> Option<R<Value>> {
     let params = parameters(name)?;
     if args.len() > params.len() {
@@ -296,6 +342,7 @@ pub(super) fn call(name: &str, args: &[Value], option_text: bool) -> Option<R<Va
         "instrrev" => instrrev(args, option_text),
         "replace" => replace(args, option_text),
         "split" => split(args, option_text),
+        "filter" => filter(args, option_text),
         _ => return None,
     })
 }

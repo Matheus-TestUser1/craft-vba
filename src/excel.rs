@@ -1176,6 +1176,7 @@ impl Excel {
             }
 
             // WorksheetFunction.
+            (XlObj::WorksheetFunction, "counta") => self.counta(host, args, named),
             (XlObj::WorksheetFunction, f)
                 if matches!(f, "vlookup" | "hlookup" | "match" | "index" | "countif" | "sumif" | "iferror" | "if" | "round" | "roundup" | "rounddown") =>
             {
@@ -1196,7 +1197,6 @@ impl Excel {
                         Value::Double(nums.iter().sum::<f64>() / nums.len() as f64)
                     }
                     "count" => Value::Double(nums.len() as f64),
-                    "counta" => Value::Double((nums.len() + text) as f64),
                     _ => return Err(VbaError::with(438, format!("WorksheetFunction.{name} isn't supported yet"))),
                 })
             }

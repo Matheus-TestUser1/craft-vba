@@ -916,6 +916,9 @@ impl<'a> Interp<'a> {
         if let Some(v) = self.global(n, &[])? {
             return Ok(v);
         }
+        if matches!(n.to_ascii_lowercase().as_str(), "error" | "error$") {
+            return self.special(n, &[], &[])?.ok_or_else(|| self.fail(VbaError::new(35)));
+        }
         if let Some(r) = builtins::call(n, &[], 0, false, &mut self.rnd) {
             return self.x(r);
         }
@@ -1143,6 +1146,18 @@ impl<'a> Interp<'a> {
     /// Built-ins that need the host or the program: MsgBox, Application.Run-style calls.
     fn special(&mut self, n: &str, vals: &[Value], named: &[(String, Value)]) -> X<Option<Value>> {
         match n.to_ascii_lowercase().as_str() {
+            "error" | "error$" => {
+                let bound = self.x(super::strings::bind(n, vals.to_vec(), named.to_vec()))?;
+                let Some(value) = bound.first().filter(|v| !matches!(v, Value::Missing)) else {
+                    return Ok(Some(Value::str(if self.err.0 == 0 { String::new() } else { self.err.1.clone() })));
+                };
+                let value = self.deref_arg(value.clone())?;
+                let number = self.x(value.to_i32())?;
+                if !(0..=65535).contains(&number) {
+                    return Err(self.fail(VbaError::new(5)));
+                }
+                Ok(Some(Value::str(if number == 0 { "" } else { super::value::describe(number) })))
+            }
             "callbyname" => self.call_by_name(vals, named).map(Some),
             "getobject" => self.get_object(vals, named).map(Some),
             "createobject" => {

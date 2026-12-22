@@ -44,6 +44,43 @@ fn boolean(v: &Value, default: bool) -> R<bool> {
 }
 
 impl Excel {
+    pub(super) fn counta(&mut self, host: &mut dyn Host, args: Args, named: &[(String, Value)]) -> R<Value> {
+        if !named.is_empty() {
+            return Err(VbaError::new(448));
+        }
+        if args.is_empty() || args.len() > 30 {
+            return Err(VbaError::new(if args.is_empty() { 449 } else { 450 }));
+        }
+        fn occupied(value: &Value) -> R<usize> {
+            match value {
+                Value::Empty | Value::Missing => Ok(0),
+                Value::Null => Err(VbaError::new(94)),
+                Value::Object(_) | Value::Array(_) | Value::Record(_) => Err(VbaError::new(13)),
+                _ => Ok(1),
+            }
+        }
+        let mut count = 0usize;
+        let mut remaining = super::MAX_CELLS;
+        for value in args {
+            match value {
+                Value::Object(crate::vba::value::Obj::Xl(object)) => {
+                    for range in self.object_ranges(object)? {
+                        remaining = remaining.checked_sub(range.count()).ok_or_else(|| VbaError::new(7))?;
+                        count += self.values(host, &range)?.iter().flatten().filter(|v| !v.is_null()).count();
+                    }
+                }
+                Value::Array(array) => {
+                    let array = array.try_borrow().map_err(|_| VbaError::new(7))?;
+                    remaining = remaining.checked_sub(array.data.len() as u64).ok_or_else(|| VbaError::new(7))?;
+                    for item in &array.data {
+                        count += occupied(item)?;
+                    }
+                }
+                other => count += occupied(other)?,
+            }
+        }
+        Ok(Value::Double(count as f64))
+    }
     fn ref_path(&self, v: &Value) -> R<Json> {
         match v {
             Value::Object(crate::vba::value::Obj::Xl(XlObj::Range(r))) => Ok(self.range_path(r)),

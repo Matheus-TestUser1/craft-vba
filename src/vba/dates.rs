@@ -231,11 +231,45 @@ fn datepart(args: &[Value]) -> R<Value> {
     };
     Ok(Value::Int(i16::try_from(part).map_err(|_| err())?))
 }
+fn weekday(args: &[Value]) -> R<Value> {
+    let value = required(args, 0)?;
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let first = week_option(args, 1, 7)?;
+    Ok(Value::Int(weekday_number(date(value)?.date(), first) as i16))
+}
+
+fn monthname(args: &[Value]) -> R<Value> {
+    let month = required(args, 0)?.to_i32()?;
+    if !(1..=12).contains(&month) {
+        return Err(err());
+    }
+    let short = args.get(1).filter(|v| !matches!(v, Value::Missing)).map(Value::to_bool).transpose()?.unwrap_or(false);
+    let index = (month - 1) as usize;
+    Ok(Value::str(if short { super::regional::month_abbr(index) } else { super::regional::month_name(index) }))
+}
+
+fn weekdayname(args: &[Value]) -> R<Value> {
+    let day = required(args, 0)?.to_i32()?;
+    if !(1..=7).contains(&day) {
+        return Err(err());
+    }
+    let short = args.get(1).filter(|v| !matches!(v, Value::Missing)).map(Value::to_bool).transpose()?.unwrap_or(false);
+    // Both supported locale profiles use Sunday. Custom NLS settings remain explicit errors.
+    let first = week_option(args, 2, 7)?;
+    let index = (day + first - 2).rem_euclid(7) as usize;
+    Ok(Value::str(if short { super::regional::weekday_abbr(index) } else { super::regional::weekday_name(index) }))
+}
+
 pub(super) fn call(name: &str, args: &[Value]) -> Option<R<Value>> {
     let (max, operation): (usize, fn(&[Value]) -> R<Value>) = match name.to_ascii_lowercase().as_str() {
         "dateadd" => (3, dateadd),
         "datediff" => (5, datediff),
         "datepart" => (4, datepart),
+        "weekday" => (2, weekday),
+        "monthname" => (2, monthname),
+        "weekdayname" => (3, weekdayname),
         _ => return None,
     };
     Some(if args.len() > max { Err(VbaError::new(450)) } else { operation(args) })

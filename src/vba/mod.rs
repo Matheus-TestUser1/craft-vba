@@ -6,6 +6,8 @@ pub mod currency;
 mod dates;
 pub mod decimal;
 pub mod dictionary;
+#[cfg(test)]
+mod easy_v59_tests;
 mod format;
 pub mod interp;
 pub mod lexer;
@@ -15,6 +17,7 @@ pub mod parser;
 mod random;
 mod regional;
 pub mod single;
+mod standard;
 mod strings;
 pub mod value;
 

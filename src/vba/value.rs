@@ -286,6 +286,7 @@ impl Value {
             Value::Str(_) => "String",
             Value::Record(r) => &r.name,
             Value::Array(a) if a.borrow().is_byte_array() => "Byte()",
+            Value::Array(a) if a.borrow().element.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("String")) => "String()",
             Value::Array(_) => "Variant()",
             Value::Object(Obj::Class(x)) => &x.name,
             Value::Object(Obj::Ado(x)) => x.type_name(),
