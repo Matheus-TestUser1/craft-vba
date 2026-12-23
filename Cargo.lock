@@ -809,7 +809,7 @@ dependencies = [
 [[package]]
 name = "winsafe"
 version = "0.0.29"
-source = "git+https://github.com/Matheus-TestUser1/winsafe.git?rev=51152ceae9e97fc87c116911356c0c71a4dc86f3#51152ceae9e97fc87c116911356c0c71a4dc86f3"
+source = "git+https://github.com/Matheus-TestUser1/winsafe.git?rev=218684b13b39991b90abc0814ee159029e4e35a2#218684b13b39991b90abc0814ee159029e4e35a2"
 
 [[package]]
 name = "wyz"
