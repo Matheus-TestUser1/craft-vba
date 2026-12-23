@@ -43,7 +43,149 @@ fn boolean(v: &Value, default: bool) -> R<bool> {
     if supplied(v) { v.to_bool() } else { Ok(default) }
 }
 
+fn formula_token(value: &Value) -> R<String> {
+    Ok(match value {
+        Value::Str(s) => {
+            if s.len() > 65_536 {
+                return Err(VbaError::new(7));
+            }
+            format!("\"{}\"", s.replace('"', "\"\""))
+        }
+        Value::Bool(true) => "TRUE".into(),
+        Value::Bool(false) => "FALSE".into(),
+        Value::Empty => "0".into(),
+        Value::Missing => String::new(),
+        Value::Error(code) => super::CELL_ERRORS.iter().find(|(n, _)| n == code).map(|(_, text)| text.to_string()).ok_or(VbaError::new(1004))?,
+        Value::Null => return Err(VbaError::new(94)),
+        Value::Array(_) | Value::Object(_) | Value::Record(_) => return Err(VbaError::new(13)),
+        v => {
+            let n = v.to_f64()?;
+            if !n.is_finite() {
+                return Err(VbaError::new(1004));
+            }
+            n.to_string()
+        }
+    })
+}
+
+fn formula_array(array: &crate::vba::value::Array) -> R<String> {
+    if array.data.len() > 10_000 {
+        return Err(VbaError::new(7));
+    }
+    // VBA array storage is row-major. Worksheet indices start at one,
+    // independently of the SAFEARRAY's lower bounds.
+    let extent = |bounds: &(i64, i64)| -> R<usize> {
+        bounds.1.checked_sub(bounds.0).and_then(|n| n.checked_add(1)).and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).ok_or(VbaError::new(1004))
+    };
+    let (height, width) = match array.bounds.as_slice() {
+        [columns] => (1, extent(columns)?),
+        [rows, columns] => (extent(rows)?, extent(columns)?),
+        _ => return Err(VbaError::with(1004, "WorksheetFunction supports one- or two-dimensional arrays")),
+    };
+    if height.checked_mul(width) != Some(array.data.len()) {
+        return Err(VbaError::new(1004));
+    }
+    let mut out = String::from("{");
+    for (i, value) in array.data.iter().enumerate() {
+        if i > 0 {
+            out.push(if i % width == 0 { ';' } else { ',' });
+        }
+        // Empty entries become numeric zero, matching an uninitialized Variant element.
+        let token = if matches!(value, Value::Missing) { "0".into() } else { formula_token(value)? };
+        if out.len().saturating_add(token.len()) > 65_535 {
+            return Err(VbaError::new(7));
+        }
+        out.push_str(&token);
+    }
+    out.push('}');
+    Ok(out)
+}
+
 impl Excel {
+    pub(super) fn aggregate(&mut self, host: &mut dyn Host, name: &str, args: Args, named: &[(String, Value)]) -> R<Value> {
+        if !named.is_empty() {
+            return Err(VbaError::new(448));
+        }
+        if args.is_empty() || args.len() > 30 {
+            return Err(VbaError::new(if args.is_empty() { 449 } else { 450 }));
+        }
+        let count_only = name == "count";
+        let (mut count, mut sum, mut min, mut max) = (0usize, 0.0_f64, None::<f64>, None::<f64>);
+        let mut add = |value: &Value, collection: bool| -> R<()> {
+            let n = match value {
+                Value::Empty | Value::Missing => return Ok(()),
+                Value::Null => return Err(VbaError::new(94)),
+                Value::Error(_) if count_only => return Ok(()),
+                Value::Error(_) => return Err(VbaError::new(1004)),
+                Value::Bool(_) | Value::Str(_) if collection => return Ok(()),
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Value::Str(_) => match value.to_f64() {
+                    Ok(n) => n,
+                    Err(_) if count_only => return Ok(()),
+                    Err(_) => return Err(VbaError::new(1004)),
+                },
+                v if v.is_numeric() => v.to_f64()?,
+                _ => return Err(VbaError::new(13)),
+            };
+            if !n.is_finite() {
+                return Err(VbaError::new(1004));
+            }
+            count += 1;
+            if matches!(name, "sum" | "average") {
+                sum += n;
+                if !sum.is_finite() {
+                    return Err(VbaError::new(1004));
+                }
+            }
+            min = Some(min.map_or(n, |m| m.min(n)));
+            max = Some(max.map_or(n, |m| m.max(n)));
+            Ok(())
+        };
+        let mut remaining = super::MAX_CELLS;
+        for value in args {
+            match value {
+                Value::Object(crate::vba::value::Obj::Xl(object)) => {
+                    for range in self.object_ranges(object)? {
+                        remaining = remaining.checked_sub(range.count()).ok_or_else(|| VbaError::new(7))?;
+                        for v in self.values(host, &range)?.iter().flatten() {
+                            // Preserve errors even when the host knows a newer error
+                            // token that has no legacy CVErr mapping in this runtime.
+                            if v.get("error").is_some() {
+                                if count_only {
+                                    continue;
+                                }
+                                return Err(VbaError::new(1004));
+                            }
+                            add(&super::to_value(v), true)?;
+                        }
+                    }
+                }
+                Value::Array(array) => {
+                    let array = array.try_borrow().map_err(|_| VbaError::new(7))?;
+                    remaining = remaining.checked_sub(array.data.len() as u64).ok_or_else(|| VbaError::new(7))?;
+                    for v in &array.data {
+                        add(v, true)?;
+                    }
+                }
+                v => add(v, false)?,
+            }
+        }
+        Ok(Value::Double(match name {
+            "count" => count as f64,
+            "min" => min.unwrap_or(0.0),
+            "max" => max.unwrap_or(0.0),
+            "average" if count == 0 => return Err(VbaError::new(1004)),
+            "average" => sum / count as f64,
+            _ => sum,
+        }))
+    }
+
     pub(super) fn counta(&mut self, host: &mut dyn Host, args: Args, named: &[(String, Value)]) -> R<Value> {
         if !named.is_empty() {
             return Err(VbaError::new(448));
@@ -354,44 +496,15 @@ impl Excel {
                     let name = self.sheets.get(r.sheet).ok_or(VbaError::new(9))?;
                     format!("'{}'!{}", name.replace('\'', "''"), r.a1())
                 }
-                Value::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
-                Value::Bool(b) => {
-                    if *b {
-                        "TRUE".into()
-                    } else {
-                        "FALSE".into()
-                    }
-                }
-                Value::Empty => "0".into(),
-                Value::Missing => String::new(),
-                Value::Error(code) => super::CELL_ERRORS.iter().find(|(n, _)| n == code).map(|(_, text)| text.to_string()).ok_or(VbaError::new(1004))?,
-                Value::Null => return Err(VbaError::new(94)),
                 Value::Array(a) => {
                     let a = a.try_borrow().map_err(|_| VbaError::new(7))?;
-                    if a.data.len() > 10_000 {
-                        return Err(VbaError::new(7));
-                    }
-                    let mut rows = Vec::new();
-                    for v in &a.data {
-                        rows.push(match v {
-                            Value::Error(code) => {
-                                super::CELL_ERRORS.iter().find(|(n, _)| n == code).map(|(_, text)| text.to_string()).ok_or(VbaError::new(1004))?
-                            }
-                            Value::Str(s) => format!("\"{}\"", s.replace('"', "\"\"")),
-                            Value::Bool(b) => {
-                                if *b {
-                                    "TRUE".into()
-                                } else {
-                                    "FALSE".into()
-                                }
-                            }
-                            _ => v.to_f64()?.to_string(),
-                        });
-                    }
-                    format!("{{{}}}", rows.join(";"))
+                    formula_array(&a)?
                 }
-                _ => v.to_f64()?.to_string(),
+                v => formula_token(v)?,
             };
+            if tokens.iter().map(String::len).sum::<usize>().saturating_add(t.len()) > 65_536 {
+                return Err(VbaError::new(7));
+            }
             tokens.push(t);
         }
         let formula = format!("={}({})", name.to_ascii_uppercase(), tokens.join(","));

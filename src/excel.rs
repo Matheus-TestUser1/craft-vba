@@ -30,6 +30,8 @@ mod multi;
 mod objects_tests;
 mod operations;
 pub mod pivots;
+#[cfg(test)]
+mod reliability_v60_tests;
 use features::Feature;
 mod printing;
 mod range_format;
@@ -779,38 +781,6 @@ impl Excel {
         Ok(r.cell(row as u32, col as u32))
     }
 
-    fn numbers(&mut self, host: &mut dyn Host, args: Args, out: &mut Vec<f64>, count_text: &mut usize) -> R<()> {
-        for a in args {
-            match a {
-                Value::Object(crate::vba::value::Obj::Xl(o)) => {
-                    let ranges = self.object_ranges(o)?;
-                    if ranges.iter().map(XlRange::count).sum::<u64>() > MAX_CELLS {
-                        return Err(VbaError::new(7));
-                    }
-                    for r in ranges {
-                        for v in self.values(host, &r)?.into_iter().flatten() {
-                            match v {
-                                Json::Number(n) => out.push(n.as_f64().unwrap_or(0.0)),
-                                Json::Null => {}
-                                _ => *count_text += 1,
-                            }
-                        }
-                    }
-                }
-                Value::Array(arr) => {
-                    for v in arr.borrow().data.iter() {
-                        if v.is_numeric() && !matches!(v, Value::Empty) {
-                            out.push(v.to_f64()?);
-                        }
-                    }
-                }
-                Value::Missing | Value::Empty => {}
-                v => out.push(v.to_f64()?),
-            }
-        }
-        Ok(())
-    }
-
     fn sheet_count_name(&mut self, host: &mut dyn Host) -> R<String> {
         let names = self.sheet_names(host)?;
         let mut n = names.len() + 1;
@@ -1182,24 +1152,7 @@ impl Excel {
             {
                 self.worksheet_function(host, f, args, named)
             }
-            (XlObj::WorksheetFunction, f) => {
-                let mut nums = Vec::new();
-                let mut text = 0usize;
-                self.numbers(host, args, &mut nums, &mut text)?;
-                Ok(match f {
-                    "sum" => Value::Double(nums.iter().sum()),
-                    "max" => Value::Double(nums.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.max(x)))).unwrap_or(0.0)),
-                    "min" => Value::Double(nums.iter().copied().fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x)))).unwrap_or(0.0)),
-                    "average" => {
-                        if nums.is_empty() {
-                            return Err(VbaError::with(1004, "Unable to get the Average property of the WorksheetFunction class"));
-                        }
-                        Value::Double(nums.iter().sum::<f64>() / nums.len() as f64)
-                    }
-                    "count" => Value::Double(nums.len() as f64),
-                    _ => return Err(VbaError::with(438, format!("WorksheetFunction.{name} isn't supported yet"))),
-                })
-            }
+            (XlObj::WorksheetFunction, f) if matches!(f, "sum" | "max" | "min" | "average" | "count") => self.aggregate(host, f, args, named),
             _ => Err(VbaError::new(438)),
         }
     }
@@ -1230,8 +1183,22 @@ impl Excel {
                 Excel::grid_value(rows, to_value)
             }
             "formula" | "formulalocal" => {
-                let rows = self.rows_of(host, &r, "formulas")?;
-                Excel::grid_value(rows, |v| Value::str(to_value(v).to_str().unwrap_or_default()))
+                if r.count() > MAX_CELLS {
+                    return Err(VbaError::new(7));
+                }
+                // The host's raw formula grid keeps null markers for constant cells.
+                // Load both grids together without changing the value cache's markers.
+                let out = self.load(host, self.range_path(&r), &["formulas", "values"])?;
+                let mut rows = Vec::new();
+                for (i, row) in out.get("values").and_then(Json::as_array).into_iter().flatten().enumerate() {
+                    let mut cells = Vec::new();
+                    for (j, value) in row.as_array().into_iter().flatten().enumerate() {
+                        let formula = out.get("formulas").and_then(|f| f.get(i)).and_then(|r| r.get(j)).filter(|v| !v.is_null());
+                        cells.push(formula.unwrap_or(value).clone());
+                    }
+                    rows.push(cells);
+                }
+                Excel::grid_value(rows, |v| if v.is_null() { Value::str("") } else { to_value(v) })
             }
             "text" => {
                 let rows = self.rows_of(host, &r, "text")?;
