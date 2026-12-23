@@ -70,6 +70,8 @@ fn parameters(name: &str) -> Option<&'static [&'static str]> {
         "weekdayname" => Some(&["weekday", "abbreviate", "firstdayofweek"]),
         "filter" => Some(&["sourcearray", "match", "include", "compare"]),
         "partition" => Some(&["number", "start", "stop", "interval"]),
+        "sln" => Some(&["cost", "salvage", "life"]),
+        "syd" => Some(&["cost", "salvage", "life", "period"]),
         "error" | "error$" => Some(&["errornumber"]),
         "rnd" | "randomize" => Some(&["number"]),
         "cverr" | "iserror" | "isnumeric" => Some(&["expression"]),

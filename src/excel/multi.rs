@@ -284,6 +284,21 @@ impl Excel {
                 bind(args, named, &[], 0)?;
                 Ok(Value::Double(ranges.iter().map(XlRange::count).sum::<u64>() as f64))
             }
+            "hasformula" | "locked" | "formulahidden" => {
+                bind(args, named, &[], 0)?;
+                if p != "hasformula" && ranges.iter().map(XlRange::count).sum::<u64>() > super::MAX_CELLS {
+                    return Err(VbaError::new(7));
+                }
+                let mut first = None;
+                for range in ranges.iter() {
+                    let value = self.range_member(host, *range, p, &[], &[])?;
+                    if matches!(value, Value::Null) || first.as_ref().is_some_and(|v| v != &value) {
+                        return Ok(Value::Null);
+                    }
+                    first = Some(value);
+                }
+                Ok(first.unwrap_or(Value::Null))
+            }
             "address" | "addresslocal" => self.range_address(host, ranges, args, named),
             "font" | "interior" => {
                 bind(args, named, &[], 0)?;

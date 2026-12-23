@@ -287,6 +287,7 @@ fn builtin_type(n: &str) -> Option<&'static str> {
         "len" | "lenb" | "instr" | "instrrev" | "lbound" | "ubound" | "rgb" | "freefile" | "lof" | "seek" => "Long",
         "vartype" | "strcomp" => "Integer",
         "weekday" | "filter" | "partition" => "Variant",
+        "sln" | "syd" => "Double",
         "cdate" | "cvdate" | "date" | "now" | "time" | "dateserial" | "timeserial" => "Date",
         "range" | "cells" | "rows" | "columns" | "activecell" | "selection" => "Range",
         "application" => "Application",

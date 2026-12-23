@@ -427,6 +427,9 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
     if let Some(result) = super::dates::call(name, args) {
         return Some(result);
     }
+    if let Some(result) = super::financial::call(name, args) {
+        return Some(result);
+    }
     if let Some(result) = super::standard::call(name, args) {
         return Some(result);
     }

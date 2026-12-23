@@ -1159,7 +1159,24 @@ impl Excel {
             // WorksheetFunction.
             (XlObj::WorksheetFunction, "counta") => self.counta(host, args, named),
             (XlObj::WorksheetFunction, f)
-                if matches!(f, "vlookup" | "hlookup" | "match" | "index" | "countif" | "sumif" | "iferror" | "if" | "round" | "roundup" | "rounddown") =>
+                if matches!(
+                    f,
+                    "vlookup"
+                        | "hlookup"
+                        | "match"
+                        | "index"
+                        | "countif"
+                        | "sumif"
+                        | "iferror"
+                        | "if"
+                        | "round"
+                        | "roundup"
+                        | "rounddown"
+                        | "sumifs"
+                        | "countifs"
+                        | "sumproduct"
+                        | "text"
+                ) =>
             {
                 self.worksheet_function(host, f, args, named)
             }
@@ -1186,12 +1203,21 @@ impl Excel {
             "pivottable" => self.range_pivot_table(host, r, args, named),
             "find" | "findnext" | "findprevious" | "sort" | "autofilter" | "copy" | "cut" | "pastespecial" | "insert" | "delete" | "currentregion"
             | "specialcells" | "rowheight" | "columnwidth" | "height" | "width" | "autofit" | "areas" => self.range_operation(host, r, p, args, named),
-            "merge" | "unmerge" | "mergearea" | "mergecells" | "wraptext" | "horizontalalignment" | "verticalalignment" => {
+            "merge" | "unmerge" | "mergearea" | "mergecells" | "wraptext" | "horizontalalignment" | "verticalalignment" | "locked" | "formulahidden" => {
                 self.range_format_member(host, r, p, args, named)
             }
             "value" | "value2" => {
                 let rows = self.values(host, &r)?;
                 Excel::grid_value(rows, to_value)
+            }
+            "hasformula" => {
+                operations::bind(args, named, &[], 0)?;
+                let out = self.load(host, self.range_path(&r), &["hasFormula"])?;
+                match out.get("hasFormula") {
+                    Some(Json::Null) => Ok(Value::Null),
+                    Some(Json::Bool(b)) => Ok(Value::Bool(*b)),
+                    _ => Err(VbaError::new(1004)),
+                }
             }
             "formula" | "formulalocal" => {
                 if r.count() > MAX_CELLS {
@@ -1409,9 +1435,10 @@ impl Excel {
                 let action = json!({"op": "set", "path": self.range_path(r), "prop": "numberFormat", "value": value.to_str()?});
                 self.write(host, action)
             }
-            (XlObj::Range(r) | XlObj::Rows(r) | XlObj::Columns(r), "mergecells" | "wraptext" | "horizontalalignment" | "verticalalignment") => {
-                self.assign_range_format(host, *r, &n, args, value)
-            }
+            (
+                XlObj::Range(r) | XlObj::Rows(r) | XlObj::Columns(r),
+                "mergecells" | "wraptext" | "horizontalalignment" | "verticalalignment" | "locked" | "formulahidden",
+            ) => self.assign_range_format(host, *r, &n, args, value),
             (XlObj::Range(r), "cells" | "item") => {
                 let target = Excel::cells(*r, args)?;
                 self.assign(host, &target, "value", &[], value)

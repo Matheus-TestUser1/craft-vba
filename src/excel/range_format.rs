@@ -43,7 +43,7 @@ impl Excel {
         // JSON null on a formatting read means a mixed range, not an empty cell.
         match out.get(key) {
             Some(Json::Null) => Ok(Value::Null),
-            Some(Json::Bool(v)) if matches!(p, "mergecells" | "wraptext") => Ok(Value::Bool(*v)),
+            Some(Json::Bool(v)) if matches!(p, "mergecells" | "wraptext" | "locked" | "formulahidden") => Ok(Value::Bool(*v)),
             Some(v) if matches!(p, "horizontalalignment" | "verticalalignment") => {
                 let n = v.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or(VbaError::new(1004))?;
                 Ok(Value::Long(n))
@@ -79,7 +79,7 @@ impl Excel {
         if r.count() > MAX_CELLS {
             return Err(VbaError::with(1004, "Formatting operations are limited to one million cells"));
         }
-        let v = if p == "wraptext" {
+        let v = if matches!(p, "wraptext" | "locked" | "formulahidden") {
             json!(value.to_bool()?)
         } else {
             let n = value.to_i32()?;
@@ -104,6 +104,8 @@ fn property(p: &str) -> Option<&'static str> {
     match p {
         "mergecells" => Some("mergeCells"),
         "wraptext" => Some("wrapText"),
+        "locked" => Some("locked"),
+        "formulahidden" => Some("formulaHidden"),
         "horizontalalignment" => Some("horizontalAlignment"),
         "verticalalignment" => Some("verticalAlignment"),
         _ => None,

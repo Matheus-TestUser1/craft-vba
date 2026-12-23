@@ -485,9 +485,36 @@ impl Excel {
             "round",
             "roundup",
             "rounddown",
+            "sumifs",
+            "countifs",
+            "sumproduct",
+            "text",
         ];
         if !allowed.contains(&name) {
             return Err(VbaError::new(438));
+        }
+        let required = match name {
+            "sumifs" => 3,
+            "countifs" | "text" => 2,
+            "sumproduct" => 1,
+            _ => 0,
+        };
+        if args.len() < required || args.iter().take(required).any(|v| matches!(v, Value::Missing)) {
+            return Err(VbaError::new(449));
+        }
+        if name == "text" && args.len() > 2 {
+            return Err(VbaError::new(450));
+        }
+        if (name == "sumifs" && args.len().is_multiple_of(2)) || (name == "countifs" && !args.len().is_multiple_of(2)) {
+            return Err(VbaError::new(1004));
+        }
+        if matches!(name, "sumifs" | "countifs") {
+            for (i, arg) in args.iter().enumerate() {
+                let range = if name == "sumifs" { i == 0 || i % 2 == 1 } else { i % 2 == 0 };
+                if range && !matches!(arg, Value::Object(crate::vba::value::Obj::Xl(XlObj::Range(_)))) {
+                    return Err(VbaError::with(1004, "Criteria ranges must be worksheet ranges"));
+                }
+            }
         }
         let mut tokens = Vec::new();
         for v in args {

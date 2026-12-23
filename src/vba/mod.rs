@@ -33,3 +33,8 @@ mod text_io_tests;
 
 mod strconv;
 pub mod text;
+
+mod financial;
+
+#[cfg(test)]
+mod easy_v62_tests;
