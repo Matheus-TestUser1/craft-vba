@@ -1,5 +1,9 @@
 # craft-vba
 
+The WinSafe dependency move is prepared locally for review. Its pinned revision,
+complete source comparison and publication requirements are documented in
+[the migration audit](docs/winsafe-migration.md).
+
 > Experimental integration checkout: use the matching modified GridCraft v30 host (documentEvents 2, debugger 4, UserForms 14, runtime checkpoint 13). ADO/COM remain bounded adapters; this is not full VBA/VBE compatibility.
 VBA macros for the craft apps (GridCraft, DeckCraft and WordCraft), as an add-in that runs in its own
 process. The app draws the Developer tab (Visual Basic, Macros, Record Macro); craft-vba does the
