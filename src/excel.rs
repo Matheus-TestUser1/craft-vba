@@ -20,6 +20,9 @@ mod borders;
 pub mod charts;
 pub mod shapes;
 use shapes::ShapeRef;
+mod calculation;
+#[cfg(test)]
+mod calculation_tests;
 mod collections;
 pub mod conditional_formats;
 mod documents;
@@ -983,7 +986,15 @@ impl Excel {
                 Ok(Value::Bool(!self.events_disabled))
             }
             (XlObj::Application, "screenupdating" | "displayalerts" | "interactive") => Ok(Value::Bool(true)),
-            (XlObj::Application, "calculation") => Ok(Value::Long(-4105)),
+            (XlObj::Application, "calculation") => {
+                operations::bind(args, named, &[], 0)?;
+                let out = self.book_request(host, json!({"op":"calculation"}))?;
+                let mode = out.get("mode").and_then(Json::as_i64).and_then(|n| i32::try_from(n).ok()).ok_or(VbaError::new(1004))?;
+                Ok(Value::Long(mode))
+            }
+            (XlObj::Application | XlObj::Worksheet(_) | XlObj::Range(_) | XlObj::Rows(_) | XlObj::Columns(_), "calculate") => {
+                self.calculate(host, o, args, named)
+            }
             (XlObj::Application, "statusbar") => Ok(Value::Bool(false)),
             (XlObj::Application, "name") => Ok(Value::str("GridCraft")),
             (XlObj::Application, "version") => Ok(Value::str("16.0")),
@@ -1358,7 +1369,18 @@ impl Excel {
                 }
                 Ok(())
             }
-            (XlObj::Application, "screenupdating" | "displayalerts" | "calculation" | "statusbar" | "interactive" | "cutcopymode") => Ok(()),
+            (XlObj::Application, "calculation") => {
+                operations::bind(args, &[], &[], 0)?;
+                let mode = value.to_i32()?;
+                if !matches!(mode, -4105 | -4135 | 2) {
+                    return Err(VbaError::new(1004));
+                }
+                let result = self.book_request(host, json!({"op":"calculation","mode":mode}));
+                self.forget_calculation();
+                result?;
+                Ok(())
+            }
+            (XlObj::Application, "screenupdating" | "displayalerts" | "statusbar" | "interactive" | "cutcopymode") => Ok(()),
             (XlObj::Application, "range" | "cells") => {
                 let s = self.active_sheet(host)?;
                 self.assign(host, &XlObj::Worksheet(s), name, args, value)

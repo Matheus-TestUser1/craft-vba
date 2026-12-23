@@ -120,6 +120,7 @@ impl Model {
             Model::Excel(x) => {
                 let o = |o: XlObj| Ok(Some(Value::Object(Obj::Xl(o))));
                 match n.as_str() {
+                    "calculate" => x.member(host, &XlObj::Application, "Calculate", args, &[]).map(Some),
                     "application" => o(XlObj::Application),
                     "worksheetfunction" => o(XlObj::WorksheetFunction),
                     "thisworkbook" => o(XlObj::Workbook),

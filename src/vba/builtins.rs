@@ -229,6 +229,7 @@ pub fn constant(name: &str) -> Option<Value> {
         "xlunderlinestyledouble" => l(-4119),
         "xlcalculationautomatic" => l(-4105),
         "xlcalculationmanual" => l(-4135),
+        "xlcalculationsemiautomatic" => l(2),
         "xlvalues" | "xlpastevalues" => l(-4163),
         "xlformulas" | "xlpasteformulas" => l(-4123),
         "xlwhole" => l(1),

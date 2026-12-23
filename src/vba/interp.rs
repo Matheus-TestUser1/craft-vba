@@ -1051,7 +1051,10 @@ impl<'a> Interp<'a> {
                 if let Some(v) = self.special(n, &vals, &named)? {
                     return Ok(v);
                 }
-                if !named.is_empty() && matches!(n.to_ascii_lowercase().as_str(), "union" | "intersect" | "names") && matches!(self.model, Model::Excel(_)) {
+                if !named.is_empty()
+                    && matches!(n.to_ascii_lowercase().as_str(), "union" | "intersect" | "names" | "calculate")
+                    && matches!(self.model, Model::Excel(_))
+                {
                     let r = self.model.member(self.host, &Obj::Xl(crate::excel::XlObj::Application), n, &vals, &named);
                     return self.x(r);
                 }
