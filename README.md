@@ -232,8 +232,10 @@ are sent in batches.
   (run-time error 5). `InsertAfter` on a paragraph's range adds the text at the end of the
   paragraph (before its mark). Mixed highlights read as `wdNoHighlight` (the bridge answers
   both as `null`).
-- Not yet: full class/interface conformance, host/COM WithEvents and external interfaces/predeclared instances, `InputBox`, complete MS-OFORMS, standalone .frx, complete workbook/worksheet event coverage, arbitrary `Declare` ABI beyond the verified Windows registry, generic `CreateObject` (COM), `Shell`, file I/O, date literals (`#1/2/2026#`), `Like` is
-  supported but `Option Compare Database` isn't.
+- Remaining VBA work and support boundaries are tracked in the
+  [current community inventory](docs/vba-community-status.md). Core project classes,
+  language file I/O and a Date-literal subset are implemented; external COM event
+  sources, complete form/event coverage, InputBox and arbitrary Declare ABI are not.
 - Module/Static variables survive in one interpreter; hosts may opt into typed checkpoints between requests.
 - A macro stops after 20,000,000 statements and 200 nested calls; Debug.Print joins its items
   with spaces.
@@ -517,11 +519,12 @@ This fork receives community contributions to the VBA integration, with the aim 
 preparing improvements for review by the original project. The paired repositories are
 [GridCraft](https://github.com/Matheus-TestUser1/gridcraft) and
 [craft-vba](https://github.com/Matheus-TestUser1/craft-vba).
-Read the [VBA contribution guide](docs/vba-contributing.md). The latest local increment is
+Read the [VBA contribution guide](docs/vba-contributing.md). The latest increment is
 [VBA v63](docs/vba-v63.md), adding Date literals, UTF-16 fixes, six byte functions and
 QBColor. [v62](docs/vba-v62.md) adds range/worksheet functions and SLN/SYD;
 [v61](docs/vba-v61.md) implements calculation modes and scopes.
-See the [current roadmap](docs/vba-status-v63.md); VBA language work remains the focus.
+See the [current inventory, test evidence and remaining work](docs/vba-community-status.md).
+VBA language work remains the focus. These paired forks are being prepared for upstream review.
 The [v60 fixes](docs/vba-v60.md) cover aggregate rules, matrix lookups and Formula reads.
 The [v59 additions](docs/vba-v59.md) include small language functions and MCP module deletion.
 
