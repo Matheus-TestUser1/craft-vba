@@ -55,6 +55,7 @@ impl Interp<'_> {
             Expr::Num(n, int) => Ok(num_literal(*n, *int)),
             Expr::Currency(c) => Ok(Value::Currency(*c)),
             Expr::Single(n) => Ok(Value::Single(*n)),
+            Expr::Date(n) => Ok(Value::Date(*n)),
             Expr::Wide(n) => Ok(Value::LongLong(*n)),
             Expr::Str(s) => Ok(Value::str(s.as_str())),
             Expr::Bool(b) => Ok(Value::Bool(*b)),

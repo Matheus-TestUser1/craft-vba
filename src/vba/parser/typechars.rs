@@ -99,8 +99,8 @@ impl Parser {
 }
 fn builtin(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
-        "left" | "right" | "mid" | "trim" | "ltrim" | "rtrim" | "ucase" | "lcase" | "chr" | "chrw" | "space" | "string" | "str" | "hex" | "oct" | "format"
-        | "input" | "environ" | "curdir" | "command" | "dir" | "error" => Some("String"),
+        "leftb" | "rightb" | "midb" | "chrb" | "left" | "right" | "mid" | "trim" | "ltrim" | "rtrim" | "ucase" | "lcase" | "chr" | "chrw" | "space"
+        | "string" | "str" | "hex" | "oct" | "format" | "input" | "environ" | "curdir" | "command" | "dir" | "error" => Some("String"),
         "cverr" => Some("Variant"),
         "iserror" => Some("Boolean"),
         "csng" => Some("Single"),
@@ -243,6 +243,7 @@ pub(super) fn infer(e: &Expr, decls: &BTreeMap<(String, String), String>, scope:
         Expr::Num(n, true) if (i32::MIN as f64..=i32::MAX as f64).contains(n) => "Long".into(),
         Expr::Num(_, _) => "Double".into(),
         Expr::Single(_) => "Single".into(),
+        Expr::Date(_) => "Date".into(),
         Expr::Wide(_) => "LongLong".into(),
         Expr::Currency(_) => "Currency".into(),
         Expr::Str(_) => "String".into(),

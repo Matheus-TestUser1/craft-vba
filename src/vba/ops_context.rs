@@ -138,6 +138,9 @@ fn compare(a: &Value, b: &Value, at: Declared, bt: Declared, text: bool) -> R<Or
         }
     }
     if (at == Declared::String && bt == Declared::Variant) || (bt == Declared::String && at == Declared::Variant) {
+        if matches!((a, b), (Value::Str(_), Value::Str(_))) {
+            return ops::compare(a, b, text);
+        }
         return Ok(ops::str_cmp(&a.to_str()?, &b.to_str()?, text));
     }
     // A numeric declaration requires numeric coercion of a String held in Variant.

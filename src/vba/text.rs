@@ -13,6 +13,18 @@ impl Text {
         let units: Vec<u16> = bytes.chunks_exact(2).filter_map(|b| <[u8; 2]>::try_from(b).ok()).map(u16::from_le_bytes).collect();
         Self { text: String::from_utf16_lossy(&units).into(), raw: Some(bytes.into()) }
     }
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        if bytes.len().is_multiple_of(2) {
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect();
+            if let Ok(text) = String::from_utf16(&units) {
+                return Self::unicode(text);
+            }
+        }
+        Self::packed(bytes)
+    }
+    pub fn units(&self) -> Vec<u16> {
+        self.bytes().as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect()
+    }
     pub fn packed_bytes(&self) -> Option<&[u8]> {
         self.raw.as_deref()
     }

@@ -47,6 +47,7 @@ impl Interp<'_> {
         Ok(match e {
             Expr::Num(_, _) => Shape::scalar(Ty::Double),
             Expr::Single(_) => Shape::scalar(Ty::Single),
+            Expr::Date(_) => Shape::scalar(Ty::Date),
             Expr::Wide(_) => Shape::scalar(Ty::LongLong),
             Expr::Currency(_) => Shape::scalar(Ty::Currency),
             Expr::Str(_) => Shape::scalar(Ty::String),
@@ -285,7 +286,9 @@ fn builtin_type(n: &str) -> Option<&'static str> {
         | "chrw" | "space" | "string" | "hex" | "oct" | "str" | "format" | "format$" | "monthname" | "weekdayname" | "error" | "error$" => "String",
         "cbool" | "isnumeric" | "isempty" | "isnull" | "isarray" | "isobject" | "iserror" | "ismissing" | "isdate" => "Boolean",
         "len" | "lenb" | "instr" | "instrrev" | "lbound" | "ubound" | "rgb" | "freefile" | "lof" | "seek" => "Long",
-        "vartype" | "strcomp" => "Integer",
+        "vartype" | "strcomp" | "ascw" | "ascb" => "Integer",
+        "instrb" | "qbcolor" => "Long",
+        "leftb" | "leftb$" | "rightb" | "rightb$" | "midb" | "midb$" | "chrb" | "chrb$" | "chrw$" => "String",
         "weekday" | "filter" | "partition" => "Variant",
         "sln" | "syd" => "Double",
         "cdate" | "cvdate" | "date" | "now" | "time" | "dateserial" | "timeserial" => "Date",

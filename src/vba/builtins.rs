@@ -329,11 +329,6 @@ fn count(args: &[Value], i: usize) -> R<usize> {
     usize::try_from(v).map_err(|_| VbaError::new(5))
 }
 
-/// Characters of `s` from `start` (0-based), at most `len`.
-fn chars_of(s: &str, start: usize, len: usize) -> String {
-    s.chars().skip(start).take(len).collect()
-}
-
 /// Days since 1899-12-30 for a civil date.
 pub fn date_serial(y: i64, m: i64, d: i64) -> f64 {
     // Months beyond 12 or below 1 roll the year, as DateSerial does.
@@ -418,6 +413,9 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
             return call(name, &[Value::Long(i32::from(*code))], base, text, rnd);
         }
     }
+    if let Some(result) = super::code_units::call(name, args, text) {
+        return Some(result);
+    }
     if let Some(result) = super::strings::call(name, args, text) {
         return Some(result);
     }
@@ -447,51 +445,6 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
                 Value::Decimal(d) => Value::Long((d.normalize().to_string().len() * if name.eq_ignore_ascii_case("lenb") { 2 } else { 1 }) as i32),
                 v => Value::Long((v.to_str()?.encode_utf16().count() * if name.eq_ignore_ascii_case("lenb") { 2 } else { 1 }) as i32),
             },
-            "left" | "left$" => Value::str(chars_of(&s(args, 0)?, 0, count(args, 1)?)),
-            "right" | "right$" => {
-                let st = s(args, 0)?;
-                let len = st.chars().count();
-                let k = count(args, 1)?.min(len);
-                Value::str(chars_of(&st, len - k, k))
-            }
-            "mid" | "mid$" => {
-                let st = s(args, 0)?;
-                let start = need(args, 1)?.to_i64()?;
-                if start < 1 {
-                    return Err(VbaError::new(5));
-                }
-                let len = match arg(args, 2) {
-                    Some(v) => usize::try_from(v.to_i64()?).map_err(|_| VbaError::new(5))?,
-                    None => usize::MAX,
-                };
-                Value::str(chars_of(&st, (start - 1) as usize, len))
-            }
-            "instr" => {
-                // InStr([start,] s1, s2[, compare]).
-                let (start, a, b, cmp) = if args.len() >= 3 && need(args, 0)?.is_numeric() && !matches!(need(args, 0)?, Value::Str(_)) {
-                    (need(args, 0)?.to_i64()?, s(args, 1)?, s(args, 2)?, arg(args, 3))
-                } else {
-                    (1, s(args, 0)?, s(args, 1)?, None)
-                };
-                if start < 1 {
-                    return Err(VbaError::new(5));
-                }
-                let insensitive = match cmp {
-                    Some(c) => c.to_i32()? == 1,
-                    None => text,
-                };
-                let (hay, needle) = if insensitive { (a.to_lowercase(), b.to_lowercase()) } else { (a, b) };
-                let hay_chars: Vec<char> = hay.chars().collect();
-                let skip = (start - 1) as usize;
-                if skip > hay_chars.len() {
-                    return Ok(Some(Value::Long(0)));
-                }
-                let rest: String = hay_chars.iter().skip(skip).collect();
-                Value::Long(match rest.find(&needle) {
-                    Some(byte) => (rest.get(..byte).unwrap_or("").chars().count() + skip + 1) as i32,
-                    None => 0,
-                })
-            }
             "trim" | "trim$" => Value::str(s(args, 0)?.trim_matches(' ')),
             "ltrim" | "ltrim$" => Value::str(s(args, 0)?.trim_start_matches(' ')),
             "rtrim" | "rtrim$" => Value::str(s(args, 0)?.trim_end_matches(' ')),
@@ -604,23 +557,15 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
                 let t = format_number(x);
                 Value::str(if x >= 0.0 { format!(" {t}") } else { t })
             }
-            "chr" | "chr$" | "chrw" | "chrw$" => {
+            "chr" | "chr$" => {
                 let c = need(args, 0)?.to_i64()?;
-                let c = if name.to_ascii_lowercase().starts_with("chrw") {
-                    char::from_u32(c as u32)
-                } else {
-                    (0..=255).contains(&c).then(|| super::super::ovba::codepage::decode(&[c as u8], 1252).chars().next()).flatten()
-                };
+                let c = (0..=255).contains(&c).then(|| super::super::ovba::codepage::decode(&[c as u8], 1252).chars().next()).flatten();
                 Value::str(c.ok_or(VbaError::new(5))?.to_string())
             }
-            "asc" | "ascw" => {
+            "asc" => {
                 let st = s(args, 0)?;
                 let c = st.chars().next().ok_or(VbaError::new(5))?;
-                let code = if name.eq_ignore_ascii_case("asc") {
-                    super::super::ovba::codepage::encode(&c.to_string(), 1252).first().copied().map(i32::from).unwrap_or(63)
-                } else {
-                    c as i32
-                };
+                let code = super::super::ovba::codepage::encode(&c.to_string(), 1252).first().copied().map(i32::from).unwrap_or(63);
                 Value::Int(code as i16)
             }
             "abs" => match need(args, 0)? {
@@ -762,6 +707,17 @@ pub fn call(name: &str, args: &[Value], base: i64, text: bool, rnd: &mut u64) ->
                     std::cmp::Ordering::Equal => 0,
                     std::cmp::Ordering::Greater => 1,
                 })
+            }
+            "qbcolor" => {
+                if args.len() > 1 {
+                    return Err(VbaError::new(450));
+                }
+                const COLORS: [i32; 16] = [
+                    0, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0, 0x808080, 0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff,
+                    0x00ffff, 0xffffff,
+                ];
+                let i = need(args, 0)?.to_i32()?;
+                Value::Long(*usize::try_from(i).ok().and_then(|i| COLORS.get(i)).ok_or(VbaError::new(5))?)
             }
             "rgb" => {
                 let c = |i: usize| -> R<i32> { Ok(need(args, i)?.to_i32()?.clamp(0, 255)) };

@@ -54,6 +54,11 @@ fn compare(args: &[Value], at: usize, option_text: bool, inherit_default: bool) 
 
 fn parameters(name: &str) -> Option<&'static [&'static str]> {
     match name.to_ascii_lowercase().as_str() {
+        "left" | "left$" | "right" | "right$" | "leftb" | "leftb$" | "rightb" | "rightb$" => Some(&["string", "length"]),
+        "mid" | "mid$" | "midb" | "midb$" => Some(&["string", "start", "length"]),
+        "ascw" | "ascb" => Some(&["string"]),
+        "chrw" | "chrw$" | "chrb" | "chrb$" => Some(&["charcode"]),
+        "qbcolor" => Some(&["color"]),
         "formatnumber" | "formatcurrency" | "formatpercent" => {
             Some(&["expression", "numdigitsafterdecimal", "includeleadingdigit", "useparensfornegativenumbers", "groupdigits"])
         }
@@ -84,7 +89,7 @@ fn parameters(name: &str) -> Option<&'static [&'static str]> {
 
 /// Bind these intrinsic signatures before dereferencing values; never discard named arguments.
 pub(super) fn bind(name: &str, mut pos: Vec<Value>, named: Vec<(String, Value)>) -> R<Vec<Value>> {
-    if name.eq_ignore_ascii_case("switch") && !named.is_empty() {
+    if matches!(name.to_ascii_lowercase().as_str(), "switch" | "instr" | "instrb") && !named.is_empty() {
         return Err(VbaError::new(448));
     }
     let Some(params) = parameters(name) else { return Ok(pos) };

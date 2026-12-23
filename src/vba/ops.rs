@@ -87,15 +87,14 @@ pub fn binary(op: BinOp, a: &Value, b: &Value, compare_text: bool) -> R<Value> {
     let null = matches!(a, Value::Null) || matches!(b, Value::Null);
     match op {
         Concat => {
-            let s = |v: &Value| if matches!(v, Value::Null) { Ok(String::new()) } else { v.to_str() };
             if matches!(a, Value::Null) && matches!(b, Value::Null) {
                 return Ok(Value::Null);
             }
-            Ok(Value::str(format!("{}{}", s(a)?, s(b)?)))
+            super::code_units::concat(a, b)
         }
         Add | Sub | Mul | Div | IntDiv | Mod | Pow if null => Ok(Value::Null),
         Add if matches!(a, Value::Str(_)) && matches!(b, Value::Str(_) | Value::Empty) || matches!(a, Value::Empty) && matches!(b, Value::Str(_)) => {
-            Ok(Value::str(format!("{}{}", a.to_str()?, b.to_str()?)))
+            super::code_units::concat(a, b)
         }
         Add | Sub | Mul | Div
             if (matches!(a, Value::Decimal(_)) || matches!(b, Value::Decimal(_)))
@@ -356,7 +355,9 @@ pub fn compare(a: &Value, b: &Value, text: bool) -> R<Ordering> {
         )
     };
     match (a, b) {
-        (Value::Str(x), Value::Str(y)) => Ok(str_cmp(x, y, text)),
+        (Value::Str(x), Value::Str(y)) => {
+            Ok(if text { super::code_units::fold_cmp(x, y) } else { x.units().cmp(&y.units()).then_with(|| x.bytes().cmp(&y.bytes())) })
+        }
         (Value::Empty, Value::Str(y)) => Ok(str_cmp("", y, text)),
         (Value::Str(x), Value::Empty) => Ok(str_cmp(x, "", text)),
         (Value::Str(s), n) if num(n) || matches!(n, Value::Empty) => Ok(match super::value::parse_number(s) {

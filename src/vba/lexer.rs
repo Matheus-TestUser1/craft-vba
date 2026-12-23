@@ -8,6 +8,7 @@ pub enum Tok {
     /// A number and whether it was written as an integer (no `.`, exponent or `#`/`!` suffix).
     Num(f64, bool),
     Single(f32),
+    Date(f64),
     /// Exact scaled units; also permits the magnitude of the minimum negative literal.
     Currency(i128),
     Wide(i128),
@@ -68,6 +69,32 @@ pub fn lex(src: &str) -> Result<Vec<Token>, (u32, String)> {
     while let Some(c) = at(i) {
         // Statement start: `Rem` comments.
         match c {
+            '#' => {
+                // File numbers remain Hash tokens. Only a complete, valid date/time
+                // within the same physical line becomes a Date token.
+                let mut end = None;
+                for k in i + 1..chars.len().min(i.saturating_add(130)) {
+                    match chars.get(k) {
+                        Some('#') => {
+                            end = Some(k);
+                            break;
+                        }
+                        Some('\r' | '\n') => break,
+                        _ => {}
+                    }
+                }
+                if let Some((end, value)) = end.and_then(|end| {
+                    let text: String = chars.get(i + 1..end)?.iter().collect();
+                    super::date_literal::parse(&text).map(|value| (end, value))
+                }) {
+                    push(&mut out, Tok::Date(value), line);
+                    i = end + 1;
+                } else {
+                    push(&mut out, Tok::Hash, line);
+                    i += 1;
+                }
+            }
+
             '\r' => {
                 i += 1;
             }

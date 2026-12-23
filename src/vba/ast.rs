@@ -38,6 +38,7 @@ pub enum Expr {
     Currency(super::currency::Currency),
     Wide(i64),
     Single(f32),
+    Date(f64),
     Str(String),
     Bool(bool),
     Nothing,

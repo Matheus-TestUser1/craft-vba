@@ -1423,6 +1423,7 @@ impl Parser {
                 self.integer_literal(n, int, suffix)
             }
             Some(Tok::Single(n)) => Ok(Expr::Single(n)),
+            Some(Tok::Date(n)) => Ok(Expr::Date(n)),
             Some(Tok::Wide(n)) => match i64::try_from(n) {
                 Ok(n) => Ok(Expr::Wide(n)),
                 Err(_) => self.err("LongLong literal overflow"),
@@ -1534,6 +1535,7 @@ fn tok_text(t: &Tok) -> String {
         Tok::Ident(s) => s.clone(),
         Tok::Num(n, _) => format!("{n}"),
         Tok::Single(n) => format!("{n}!"),
+        Tok::Date(_) => "date literal".into(),
         Tok::Wide(n) => format!("{n}^"),
         Tok::Currency(n) => format!("Currency({n} scaled units)"),
         Tok::Str(s) => format!("\"{s}\""),
