@@ -1,4 +1,4 @@
-> **Unreleased local migration:** this tree is a compatibility launcher for the implementation in sibling `craft-libs/crates/vba`. The shared runtime requires Rust 1.95 or later. Build/test its examples and regression suite from the craft-libs workspace; historical standalone example commands below are superseded. See [shared-runtime.md](docs/shared-runtime.md).
+> **Published unreleased draft proposal:** this tree is a compatibility launcher for the implementation in sibling `craft-libs/crates/vba`. The shared runtime requires Rust 1.95 or later. Build/test its examples and regression suite from the craft-libs workspace; historical standalone example commands below are superseded. See [shared-runtime.md](docs/shared-runtime.md).
 
 # craft-vba
 
@@ -72,7 +72,18 @@ Line numbers count the module's stored source, its `Attribute VB_Name` line incl
 it (`Sub Go(control As IRibbonControl)`, with `control.Id` and `control.Tag`); a Sub without
 parameters runs as it is. Such callbacks aren't in `macros/list`, as in Excel's Macros box.
 
-## What runs
+## Historical implementation inventory
+
+The following baseline and numbered increments preserve the original project's
+history, not current absence/publication/acceptance claims. Later milestones
+supersede earlier limits (including GetObject/indexed PUTREF and debugger controls).
+The [current integration inventory](https://github.com/Matheus-TestUser1/gridcraft/blob/c027d7ea61707cf1e74cb9550f14c15e20ac441b/docs/vba-community-status.md)
+and [verification record](https://github.com/Matheus-TestUser1/gridcraft/blob/c027d7ea61707cf1e74cb9550f14c15e20ac441b/docs/vba-verification-2026-12-27.md)
+state the supported subset and source stages. The runtime is proposed in craft-libs;
+this tree does not independently own or certify all app integrations. Native
+Windows/Excel/COM acceptance remains pending.
+
+### Baseline supported surface
 
 - **Modules:** `Option Explicit`, `Option Base`, `Option Compare Text`; module variables and
   constants (`Public`/`Private`), `Enum`; `Sub`, `Function`, `Property Get` with `ByVal`/`ByRef`,
@@ -517,20 +528,21 @@ events are isolated from handler-local event suppression. Multi-area Change
 targets preserve cut unions. Requires the matching documentEvents 2 host.
 
 
-## VBA community development
+## Current community review
 
-This fork receives community contributions to the VBA integration, with the aim of
-preparing improvements for review by the original project. The paired repositories are
-[GridCraft](https://github.com/Matheus-TestUser1/gridcraft) and
-[craft-vba](https://github.com/Matheus-TestUser1/craft-vba).
-Read the [VBA contribution guide](docs/vba-contributing.md). The latest increment is
-[VBA v63](docs/vba-v63.md), adding Date literals, UTF-16 fixes, six byte functions and
-QBColor. [v62](docs/vba-v62.md) adds range/worksheet functions and SLN/SYD;
-[v61](docs/vba-v61.md) implements calculation modes and scopes.
-See the [current inventory, test evidence and remaining work](docs/vba-community-status.md).
-VBA language work remains the focus. These paired forks are being prepared for upstream review.
-The [v60 fixes](docs/vba-v60.md) cover aggregate rules, matrix lookups and Formula reads.
-The [v59 additions](docs/vba-v59.md) include small language functions and MCP module deletion.
+This repository is a compatibility launcher/re-export proposal, submitted as
+[sirmmo/craft-vba#4](https://github.com/sirmmo/craft-vba/pull/4). Reusable interpreter
+and bridge ownership/release are proposed in craft-libs, subject to agreement.
+The sources are published drafts, not accepted/merged releases. Current staging
+still needs a sibling craft-libs checkout; original crates.io WinSafe is retained.
 
-See [standalone setup and validation](docs/vba-integration-v58.md), the
-[supported v58 subset](docs/vba-v58.md) and [known compatibility gaps](docs/vba-audit-v58.md).
+See [GridCraft #5892](https://github.com/storytold/gridcraft/pull/5892),
+[the split review index](https://github.com/Matheus-TestUser1/gridcraft/pull/6) and
+[RFC-0158](https://github.com/storytold/craft-contrib/pull/158). Current status and
+verification are linked above; local test results do not imply remote CI/native
+acceptance. Five integration-wide clock exceptions (four bridge, one engine) need
+a decision. AI-origin VBA execution/debugging/grants are refused by the paired
+host, while source inspection/editing remains possible. Normal user consent is separate.
+
+This documentation alignment changes no executable/test source and reruns no
+runtime tests. Inherited authorship, licences, assets and notices are retained.
