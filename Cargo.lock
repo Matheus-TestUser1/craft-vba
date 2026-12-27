@@ -162,13 +162,30 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "craft-vba"
-version = "0.1.5"
+version = "0.1.0"
 dependencies = [
  "cfb",
  "chrono",
+ "craft-win32",
  "encoding_rs",
  "rust_decimal",
  "serde_json",
+ "winsafe",
+]
+
+[[package]]
+name = "craft-vba"
+version = "0.1.5"
+dependencies = [
+ "craft-vba 0.1.0",
+ "serde_json",
+]
+
+[[package]]
+name = "craft-win32"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
  "winsafe",
 ]
 
@@ -798,6 +815,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link",
+]
+
+[[package]]
 name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -809,7 +835,8 @@ dependencies = [
 [[package]]
 name = "winsafe"
 version = "0.0.29"
-source = "git+https://github.com/Matheus-TestUser1/winsafe.git?rev=218684b13b39991b90abc0814ee159029e4e35a2#218684b13b39991b90abc0814ee159029e4e35a2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ef0ffc427f045c0cc9ebffd6f4f91153dcd2a1547b5c3c29ee3f541e16e95c6"
 
 [[package]]
 name = "wyz"
